@@ -1,7 +1,7 @@
 {
   "name": "opencode-antigravity-agent",
-  "version": "0.2.0",
-  "description": "Local Antigravity ACP chat for the OpenCode V2 composer",
+  "version": "0.4.0",
+  "description": "Antigravity Agent for OpenCode: runs the official Antigravity CLI the way Claude Agent runs Claude Code",
   "type": "module",
   "exports": {
     ".": "./src/index.ts"
@@ -9,11 +9,14 @@
   "files": [
     "src",
     "README.md",
-    "PLAN.md"
+    "PLAN.md",
+    "NOTICE"
   ],
   "scripts": {
     "check": "tsc --noEmit",
-    "test": "bun test ./test"
+    "test": "bun test ./test",
+    "test:native": "node test/native.mjs",
+    "test:live": "node test/live.mjs --live"
   },
   "dependencies": {
     "@opencode/plugin": "2.6.7"

@@ -1,6 +1,6 @@
 {
   "compilerOptions": {
-    "target": "ES2022", "module": "preserve", "moduleResolution": "bundler",
+    "target": "ES2024", "module": "preserve", "moduleResolution": "bundler",
     "strict": true, "skipLibCheck": true, "noEmit": true, "types": ["node"]
   },
   "include": ["src"]

@@ -1,74 +1,173 @@
-import { createInterface } from "node:readline"
+#!/usr/bin/env node
+// A scripted stand-in for `agy`. The last text block of a prompt picks what it does, so no model or account is involved.
 import { appendFileSync } from "node:fs"
+import { createInterface } from "node:readline"
 
-const [command] = process.argv.slice(2)
-process.on("uncaughtException",e=>{
-  if (process.env.FIXTURE_RECORD) appendFileSync(process.env.FIXTURE_RECORD+".error",e.message)
-  process.exit(1)
-})
-if (command === "login") process.exit(0)
+const [command, ...rest] = process.argv.slice(2)
+const record = (entry) => process.env.FIXTURE_LOG && appendFileSync(process.env.FIXTURE_LOG, JSON.stringify(entry) + "\n")
+if (command === "login") process.exit(process.env.FIXTURE_SIGNED_OUT ? 1 : 0)
 if (command === "models") {
-  console.log("example-low\tExample (Low)\nexample-high\tExample (High)")
+  console.log("Fetching available models...\nexample-low\tExample (Low)\nexample-high\tExample (High)")
+  process.exit(0)
+}
+if (command === "usage") {
+  console.log("Example models\tWeekly Limit Remaining\t94%\t2030-01-01T00:00:00Z")
+  process.exit(0)
+}
+if (command === "conversations") {
+  record({ method: "clean", params: rest })
   process.exit(0)
 }
 if (command !== "acp") process.exit(1)
-const configOptions = [
-  {id:"model",currentValue:"example",options:[{value:"example"}]},
-  {id:"mode",currentValue:"default",options:[{value:"plan"},{value:"default"}]},
-  {id:"thought_level",currentValue:"high",options:[{value:"high"},{value:"low"}]}
+record({ method: "start", params: {} })
+
+const send = (message) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\n")
+const options = () => [
+  { id: "model", currentValue: "other", options: [{ value: "other" }, { value: "example" }] },
+  { id: "thought_level", currentValue: "high", options: [{ value: "low" }, { value: "high" }] },
+  { id: "mode", currentValue: "default", options: [{ value: "default" }, { value: "plan" }] },
 ]
-const send = body => console.log(JSON.stringify({jsonrpc:"2.0",...body}))
-let active
-for await (const line of createInterface({input:process.stdin})) {
-  const m = JSON.parse(line)
-  const {id,method,params:p} = m
-  if (process.env.FIXTURE_RECORD) appendFileSync(process.env.FIXTURE_RECORD,JSON.stringify(m,(key,val)=>key==="headers"?[]:val)+"\n")
-  const reply = result => send({id,result})
-  const update = update => send({method:"session/update",params:{sessionId:"fixture",update}})
-  switch(method) {
-    case "initialize": reply({protocolVersion:1,agentCapabilities:{mcpCapabilities:{http:true},promptCapabilities:{embeddedContext:true,image:true,audio:true}}}); break
-    case "session/load":
-      update({sessionUpdate:"agent_message_chunk",content:{type:"text",text:"STALE_OUTPUT"}})
-      reply({configOptions}); break
-    case "session/new":
-      if(process.env.FIXTURE_RECORD){
-        const endpoint=p.mcpServers[0]
-        if(!endpoint) throw Error("No connected MCP tools")
-        async function rpc(method,params){
-          const res=await fetch(endpoint.url,{method:"POST",headers:{Authorization:endpoint.headers[0].value,"Content-Type":"application/json"},
-            body:JSON.stringify({jsonrpc:"2.0",id:1,method,params})})
-          return (await res.json()).result
-        }
-        const list=await rpc("tools/list",{})
-        if(!list.tools.some(t=>t.name==="example_check")) throw Error("test MCP missing")
-        const result=await rpc("tools/call",{name:"example_check",arguments:{}})
-        if(!JSON.stringify(result).includes("NATIVE_MCP_OK")) throw Error("MCP execution failed")
-      }
-      reply({sessionId:"fixture",configOptions}); break
-    case "session/set_config_option":
-      configOptions.find(c=>c.id===p.configId).currentValue=p.value
-      reply({configOptions}); break
-    case "session/prompt":{
-      const text = p.prompt[0].text
-      if (text==="quota") {send({id,error:{code:-1,message:"quota exhausted"}});break}
-      if (text==="wait") break
-      if (text==="approve") {
-        active=id
-        send({id:900,method:"session/request_permission",params:{sessionId:"fixture",toolCall:{title:"Check example"},options:[
-          {kind:"allow_always",optionId:"always"},{kind:"allow_once",optionId:"once"}]}})
-        break
-      }
-      update({sessionUpdate:"tool_call",toolCallId:"call-1",kind:"read",rawInput:{Path:"fixture.md"},title:"Read example"})
-      update({sessionUpdate:"tool_call_update",toolCallId:"call-1",status:"completed",rawOutput:"fixture contents"})
-      for(const word of ["ACP","_OK"]) update({sessionUpdate:"agent_message_chunk",content:{type:"text",text:word}})
-      reply({stopReason:"end_turn",usage:{inputTokens:5,outputTokens:3}})
-      break
-    }
-    default:
-      if (id===900) {
-        const result=m.result.outcome
-        update({sessionUpdate:"agent_message_chunk",content:{type:"text",text:result.optionId || result.outcome}})
-        send({id:active,result:{stopReason:"end_turn"}})
-      }
+let serial = 0
+const answers = new Map()
+const sessions = new Map()
+
+// One conversation. Several run side by side in one process.
+function open(sessionId, server) {
+  const s = { sessionId, server, configOptions: options(), turn: undefined }
+  const update = (update) => send({ method: "session/update", params: { sessionId, update } })
+  const say = (text) => update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text }, messageId: `step-${++serial}` })
+  const ask = (toolCall) =>
+    new Promise((resolve) => {
+      const id = `ask-${++serial}`
+      answers.set(id, resolve)
+      send({
+        id,
+        method: "session/request_permission",
+        params: { sessionId, toolCall, options: [{ kind: "allow_once", optionId: "allow" }, { kind: "reject_once", optionId: "deny" }] },
+      })
+    })
+
+  async function mcp(method, params, signal) {
+    const response = await fetch(server.url, {
+      method: "POST",
+      signal,
+      headers: { "Content-Type": "application/json", [server.headers[0].name]: server.headers[0].value },
+      body: JSON.stringify({ jsonrpc: "2.0", id: ++serial, method, params }),
+    })
+    const { result, error } = await response.json()
+    if (error) throw new Error(error.message)
+    return result
   }
+
+  // Reports the call over ACP, makes it over MCP, then repeats the update, as Antigravity does.
+  async function call(name, input, signal) {
+    const id = `call-${process.pid}-${++serial}`
+    const tool = { toolCallId: id, name: `mcp_${server.name}_${name}`, kind: "other", title: name, rawInput: { ...input, toolSummary: "Fixture" } }
+    update({ sessionUpdate: "tool_call", status: "in_progress", ...tool })
+    if ((await ask(tool)).optionId !== "allow") throw new Error("OpenCode tool was not allowed")
+    const result = await mcp("tools/call", { name, arguments: input }, signal)
+    update({ sessionUpdate: "tool_call_update", status: "completed", ...tool })
+    return result.content.map((part) => part.text ?? part.type).join("")
+  }
+
+  async function run(text, signal) {
+    const [verb, ...words] = text.split("\n")[0].split(" ")
+    if (verb === "quota") throw new Error("RESOURCE_EXHAUSTED: quota exceeded")
+    if (verb === "wait") {
+      say("Partial")
+      return new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason)))
+    }
+    // Any OpenCode tool: `opencode read {"path":"a.txt"}`
+    if (verb === "opencode") return say(`Result: ${await call(words[0], JSON.parse(words.slice(1).join(" ")), signal)}`)
+    if (verb === "call") return say(`Result: ${await call("lookup", { q: words[0] }, signal)}`)
+    if (verb === "twice") {
+      const first = await call("lookup", { q: "1" }, signal)
+      return say(`Results: ${first} ${await call("lookup", { q: "2" }, signal)}`)
+    }
+    if (verb === "native") {
+      const tool = { toolCallId: `native-${++serial}`, name: "write_file", kind: "edit", title: "File a.txt", rawInput: { Path: words[0] ?? "a.txt", Content: "x" } }
+      update({ sessionUpdate: "tool_call", status: "pending", ...tool })
+      const outcome = await ask(tool)
+      update({ sessionUpdate: "tool_call_update", status: outcome.optionId === "allow" ? "completed" : "failed", ...tool })
+      return say(outcome.optionId ?? outcome.outcome)
+    }
+    say(`Echo: ${text.split("\n")[0]}`)
+  }
+
+  s.prompt = async ({ prompt }) => {
+    // A second prompt steers the running turn: the first ends and the second carries on.
+    if (s.turn) {
+      s.turn.handover()
+      return new Promise((resolve, reject) => s.turn.done.then(resolve, reject))
+    }
+    const controller = new AbortController()
+    const text = prompt.findLast((block) => block.type === "text").text
+    const done = run(text, controller.signal).then(
+      () => {
+        update({ sessionUpdate: "session_info_update", title: "Fixture title" })
+        update({
+          sessionUpdate: "usage_update",
+          used: 1000,
+          size: 200_000,
+          _meta: { antigravity: { turnUsage: { inputTokens: 100, cachedReadTokens: 850, outputTokens: 50, thoughtTokens: 20 } } },
+        })
+        return { stopReason: "end_turn" }
+      },
+      (error) => {
+        if (controller.signal.aborted) return { stopReason: "cancelled" }
+        throw error
+      },
+    )
+    const steered = Promise.withResolvers()
+    s.turn = { controller, done, handover: () => steered.resolve({ stopReason: "end_turn" }) }
+    const finished = done.finally(() => (s.turn = undefined))
+    finished.catch(() => {})
+    return Promise.race([finished, steered.promise])
+  }
+  s.mcp = mcp
+  sessions.set(sessionId, s)
+  return s
 }
+
+async function start(sessionId, params) {
+  const s = open(sessionId, params.mcpServers[0])
+  if (s.server) await s.mcp("tools/list", {})
+  return { sessionId, configOptions: s.configOptions }
+}
+
+const methods = {
+  initialize: () => ({
+    protocolVersion: 1,
+    agentCapabilities: { mcpCapabilities: { http: true }, sessionCapabilities: { resume: {}, fork: {}, close: {} } },
+  }),
+  "session/new": (params) => start(`agy-${process.pid}-${++serial}`, params),
+  "session/fork": (params) => start(`fork-${process.pid}-${++serial}`, params),
+  "session/resume"(params) {
+    if (process.env.FIXTURE_LOST || /^0+-/.test(params.sessionId)) throw new Error("Session not found")
+    return start(params.sessionId, params)
+  },
+  "session/close": ({ sessionId }) => (sessions.delete(sessionId), {}),
+  "session/set_config_option"({ sessionId, configId, value }) {
+    const { configOptions } = sessions.get(sessionId)
+    configOptions.find((option) => option.id === configId).currentValue = value
+    return { configOptions }
+  },
+  "session/prompt": (params) => sessions.get(params.sessionId).prompt(params),
+  "session/cancel": ({ sessionId }) => sessions.get(sessionId)?.turn?.controller.abort(new Error("cancelled")),
+}
+
+for await (const line of createInterface({ input: process.stdin })) {
+  const { id, method, params, result } = JSON.parse(line)
+  if (!method) {
+    answers.get(id)?.(result.outcome)
+    continue
+  }
+  record({ method, params: { ...params, mcpServers: undefined } })
+  Promise.resolve()
+    .then(() => methods[method](params))
+    .then(
+      (result) => id !== undefined && send({ id, result }),
+      (error) => id !== undefined && send({ id, error: { code: -32000, message: error.message } }),
+    )
+}
+process.exit(0)
