@@ -20,7 +20,7 @@ const tool = {
   inputSchema: { type: "object" as const, properties: { q: { type: "string" as const } } },
 }
 
-function setup(input: { parkMs?: number; permission?: Permission; storage?: Map<string, any>; env?: Record<string, string> } = {}) {
+function setup(input: { parkMs?: number; hostIdleMs?: number; permission?: Permission; storage?: Map<string, any>; env?: Record<string, string> } = {}) {
   const folder = mkdtempSync(join(tmpdir(), "agy-agent-"))
   const log = join(folder, "log.jsonl")
   const env = { ...process.env, FIXTURE_LOG: log, ...input.env }
@@ -30,6 +30,7 @@ function setup(input: { parkMs?: number; permission?: Permission; storage?: Map<
     version: "0",
     directory: folder,
     parkMs: input.parkMs,
+    hostIdleMs: input.hostIdleMs,
     context: () => {},
     permission: async (request) => {
       asked.push(request.tool.name)
@@ -59,6 +60,7 @@ function setup(input: { parkMs?: number; permission?: Permission; storage?: Map<
     sessions,
     storage,
     asked,
+    processes: () => calls().filter((call) => call.method === "start").length,
     methods: () => calls().map((call) => call.method).filter((method) => /new|resume|fork|prompt|cancel|clean/.test(method)),
     prompts: () => calls().flatMap((call) => (call.method === "session/prompt" ? [JSON.stringify(call.params.prompt)] : [])),
     calls,
@@ -70,7 +72,7 @@ function setup(input: { parkMs?: number; permission?: Permission; storage?: Map<
           agent: "build",
           model: "example",
           mode: "default",
-          system: "system",
+          system: { role: "system" },
           prompt,
           tools: [tool],
           emit: (part) => parts.push(part),
@@ -199,7 +201,7 @@ test("an undo forks at the last shared turn", async () => {
   await t.run([...one, assistant("Echo: one"), user("other")])
   expect(t.methods()).toEqual(["session/new", "session/prompt", "session/prompt", "session/fork", "session/prompt"])
   const fork = t.calls().find((call) => call.method === "session/fork")!
-  expect(fork.params._meta.jetbrains.air.fork.messageId).toBe("step-2")
+  expect(fork.params._meta.jetbrains.air.fork.messageId).toBe("step-3")
   expect(t.prompts()[2]).toBe(JSON.stringify([{ type: "text", text: "other" }]))
 })
 
@@ -232,11 +234,72 @@ test("resumes after a restart, and rebuilds when Antigravity lost the conversati
   expect(lost.prompts()[0]).toContain("Echo: one")
 })
 
-test("a change of instructions resumes in a new process", async () => {
+test("a change of instructions resumes in the same process", async () => {
   const t = setup()
   await t.run([user("one")])
-  await t.run([user("one"), assistant("Echo: one"), user("two")], { system: "another role" })
+  await t.run([user("one"), assistant("Echo: one"), user("two")], { system: { role: "another role" } })
   expect(t.methods()).toEqual(["session/new", "session/prompt", "session/resume", "session/prompt"])
+  expect(t.processes()).toBe(1)
+})
+
+test("sessions share one process and keep their tools and replies apart", async () => {
+  const t = setup()
+  const [a, b] = await Promise.all([t.run([user("call a")]), t.run([user("call b")], { sessionID: "ses_2" })])
+  expect(callsOf(a)).toMatchObject([{ input: '{"q":"a"}' }])
+  expect(callsOf(b)).toMatchObject([{ input: '{"q":"b"}' }])
+  const [first, second] = await Promise.all([
+    t.run([user("call a"), ...ran(a, "A")]),
+    t.run([user("call b"), ...ran(b, "B")], { sessionID: "ses_2" }),
+  ])
+  expect([text(first), text(second)]).toEqual(["Result: A", "Result: B"])
+  expect(t.processes()).toBe(1)
+})
+
+test("stopping one session leaves the others running", async () => {
+  const t = setup()
+  const abort = new AbortController()
+  const running = t.run([user("wait")], {}, abort.signal).catch(() => "stopped")
+  const other = await t.run([user("call x")], { sessionID: "ses_2" })
+  while (!t.prompts().some((prompt) => prompt.includes("wait"))) await Bun.sleep(10)
+  abort.abort()
+  expect(await running).toBe("stopped")
+  await t.sessions.remove("ses_1")
+  expect(text(await t.run([user("call x"), ...ran(other, "X")], { sessionID: "ses_2" }))).toBe("Result: X")
+  expect(t.processes()).toBe(1)
+})
+
+test("warming starts the process that the first message uses", async () => {
+  const t = setup()
+  await Promise.all([t.sessions.warm(), t.sessions.warm()])
+  expect(t.processes()).toBe(1)
+  await t.run([user("hello")])
+  expect(t.processes()).toBe(1)
+  // Only the resume that signs in, then the real conversation.
+  expect(t.methods()).toEqual(["session/resume", "session/new", "session/prompt"])
+})
+
+test("replacing the process waits for running turns and keeps conversations", async () => {
+  const t = setup()
+  const first = await t.run([user("call x")])
+  await t.sessions.recycle()
+  const history: LanguageModelV3Prompt = [user("call x"), ...ran(first, "A")]
+  expect(text(await t.run(history))).toBe("Result: A")
+  await Bun.sleep(200)
+  expect(text(await t.run([...history, assistant("Result: A"), user("next")]))).toBe("Echo: next")
+  expect(t.processes()).toBe(2)
+  expect(t.methods()).toEqual(["session/new", "session/prompt", "session/resume", "session/prompt"])
+})
+
+test("an idle process stops, but not during a turn", async () => {
+  const t = setup({ hostIdleMs: 60 })
+  const first = await t.run([user("call x")])
+  await Bun.sleep(250)
+  const history: LanguageModelV3Prompt = [user("call x"), ...ran(first, "A")]
+  expect(text(await t.run(history))).toBe("Result: A")
+  expect(t.processes()).toBe(1)
+  await Bun.sleep(400)
+  expect(text(await t.run([...history, assistant("Result: A"), user("next")]))).toBe("Echo: next")
+  expect(t.processes()).toBe(2)
 })
 
 test("a side call runs in a copy that is deleted afterwards", async () => {

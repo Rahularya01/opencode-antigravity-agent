@@ -1,6 +1,6 @@
 import type { LanguageModelV3FinishReason, LanguageModelV3StreamPart } from "@ai-sdk/provider"
 import type { ToolCall, Update } from "../agy/protocol"
-import { invocation, SERVER } from "../tools/names"
+import { own } from "../tools/names"
 import { artifact, card, output } from "../tools/native"
 import type { Call } from "../tools/pending"
 
@@ -19,7 +19,7 @@ export const finishReason = (raw: string): LanguageModelV3FinishReason => ({ uni
 export type Native = Map<string, { name: string; done: boolean }>
 
 // Turns one step of Antigravity updates into AI SDK stream parts.
-export function make(push: (part: LanguageModelV3StreamPart) => void, native: Native) {
+export function make(push: (part: LanguageModelV3StreamPart) => void, native: Native, server: string) {
   let open: { type: "text" | "reasoning"; id: string } | undefined
   let serial = 0
   let text = ""
@@ -43,7 +43,7 @@ export function make(push: (part: LanguageModelV3StreamPart) => void, native: Na
   // `providerExecuted` tells OpenCode the tool already ran, so it only draws the card.
   function tool(call: ToolCall) {
     // OpenCode runs these itself and draws its own card.
-    if (invocation(call)?.server === SERVER || call.name === "update_steps") return
+    if (own(call, server) || call.name === "update_steps") return
     const known = native.get(call.toolCallId)
     if (known?.done) return
     const toolCallId = call.toolCallId

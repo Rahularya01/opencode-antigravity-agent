@@ -2,10 +2,10 @@ import { expect, test } from "bun:test"
 import { parseModels, parseUsage } from "../src/agy/cli"
 import { instructions } from "../src/instructions"
 import { content } from "../src/language-model/convert-message"
-import { short } from "../src/tools/names"
+import * as Names from "../src/tools/names"
 import { artifact, asks, card, patch } from "../src/tools/native"
 import { make } from "../src/tools/pending"
-import { serve } from "../src/tools/server"
+import { make as makeServer } from "../src/tools/server"
 import { format } from "../src/usage-command"
 
 const result = (text: string) => ({ content: [{ type: "text" as const, text }] })
@@ -37,8 +37,10 @@ test("pairs a tool call with its MCP request in either order", async () => {
 
 test("the tool server needs its token and refuses web pages and unknown tools", async () => {
   const name = "server.with/odd names"
-  const server = await serve([{ type: "function", name, inputSchema: { type: "object" } }], async (tool) => result(tool))
-  const { url, headers } = server.servers[0]!
+  const server = makeServer()
+  const tools = [{ type: "function" as const, name, inputSchema: { type: "object" as const } }]
+  const id = Names.server("ses_1", tools)
+  const [{ url, headers }] = (await server.offer(id, tools, async (tool) => result(tool))) as [any]
   const rpc = (method: string, params: object, extra: Record<string, string> = {}) =>
     fetch(url, {
       method: "POST",
@@ -51,12 +53,21 @@ test("the tool server needs its token and refuses web pages and unknown tools", 
     const list = (await (await rpc("tools/list", {})).json()) as any
     expect(list.result.tools[0].name).toMatch(/^[\w-]+$/)
     expect(list.result.tools[0]._meta).toEqual({ "antigravity/alwaysLoad": true })
-    expect(((await (await rpc("tools/call", { name: short(name) })).json()) as any).result).toEqual(result(name))
+    expect(((await (await rpc("tools/call", { name: Names.short(name, id) })).json()) as any).result).toEqual(result(name))
     expect(((await (await rpc("tools/call", { name: "shell" })).json()) as any).error.code).toBe(-32602)
+    // Another session's name does not open these tools, and closing the session takes them away.
+    const other = await fetch(url.replace(id, "opencode_other"), {
+      method: "POST",
+      headers: { Authorization: headers[0]!.value },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    })
+    expect(((await other.json()) as any).result.tools).toEqual([])
+    server.withdraw(id)
+    expect(((await (await rpc("tools/call", { name: Names.short(name, id) })).json()) as any).error.code).toBe(-32602)
+    expect(await server.offer("empty", [], async () => result(""))).toEqual([])
   } finally {
-    server.close()
+    await server.close()
   }
-  expect((await serve([], async () => result(""))).servers).toEqual([])
 })
 
 test("maps Antigravity's tools to OpenCode permissions", () => {

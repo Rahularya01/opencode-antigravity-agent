@@ -6,7 +6,7 @@ import type {
 } from "@ai-sdk/provider"
 import type { Request } from "../sessions"
 import { explain } from "./errors"
-import { AGENT_OPTION, INSTRUCTIONS_OPTION, make as makeSystem } from "./system-prompt"
+import { AGENT_OPTION, INSTRUCTIONS_OPTION } from "./system-prompt"
 
 export const KIND_HEADER = "x-opencode-antigravity-kind"
 export const AGENT_HEADER = "x-opencode-antigravity-agent"
@@ -57,11 +57,10 @@ export function make(modelId: string, deps: Dependencies): LanguageModelV3 {
                 model: modelId,
                 effort: string(settings?.effort),
                 mode: deps.mode(agent),
-                system: makeSystem({
+                system: {
                   role: string(settings?.[AGENT_OPTION]),
                   instructions: string(settings?.[INSTRUCTIONS_OPTION]),
-                  tools: tools.length > 0,
-                }),
+                },
                 prompt: options.prompt,
                 tools,
                 emit: (part) => {

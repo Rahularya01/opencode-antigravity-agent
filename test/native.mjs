@@ -61,7 +61,10 @@ try {
   const second = run("hello again", "--session", first.session, "--file", join(project, "note.txt"))
   assert(second.text.includes("Echo:"))
   assert.equal(calls("session/new").length, 1, "the conversation is resumed, not rebuilt")
-  assert.equal(calls("session/resume").length, 1)
+  // The all-zero ID only signs Antigravity in ahead of the first message.
+  const resumes = calls("session/resume").map((call) => call.params.sessionId)
+  assert.equal(resumes.filter((id) => !id.startsWith("00000000-")).length, 1)
+  assert(resumes.some((id) => id.startsWith("00000000-")), "a project that used Antigravity warms it at start")
   const prompt = JSON.stringify(calls("session/prompt").at(-1).params.prompt)
   assert(prompt.includes("NOTE_CONTENT") && !prompt.includes("conversation-checkpoint"))
 

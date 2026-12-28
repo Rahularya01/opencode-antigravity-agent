@@ -40,7 +40,7 @@ OpenCode's permission rules do not see those calls.
 
 ## How it works
 
-Each OpenCode session has one `agy acp` process and one Antigravity conversation.
+The sessions of a project share one `agy acp` process, and each has its own Antigravity conversation.
 
 - **Tools.** Every tool OpenCode offers the agent, including skills, MCP tools, subagents and questions, is served to
   Antigravity by a local MCP server with a random token. A call pauses Antigravity's turn, OpenCode runs the tool with its
@@ -50,7 +50,10 @@ Each OpenCode session has one `agy acp` process and one Antigravity conversation
 - **History.** Only new messages are sent. An undo or fork copies the Antigravity conversation at the last shared turn.
   When there is none, OpenCode's history starts a new conversation.
 - **Compaction** runs in a copy of the conversation, which is then deleted.
-- **Lifetime.** A process stops after five idle minutes and the next message resumes the conversation.
+- **Speed.** Starting the process and signing in takes about four seconds. A project that used Antigravity in the last
+  week does this when it opens, and any project does it when you pick an Antigravity model. After that, opening or
+  resuming a conversation takes milliseconds. The rest of the wait is the model, so a lighter model or lower effort helps.
+- **Lifetime.** The process stops after an idle hour (it uses about 260 MB) and the next message starts it again.
 
 ### Differences from Claude Agent
 

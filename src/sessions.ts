@@ -6,26 +6,30 @@ import type {
   LanguageModelV3TextPart,
   LanguageModelV3ToolCallPart,
 } from "@ai-sdk/provider"
+import { randomUUID } from "node:crypto"
 import type { Interface as Cli } from "./agy/cli"
+import { make as makeHost } from "./agy/host"
 import type { ToolCall } from "./agy/protocol"
 import { start, type Permission, type Session, type Source } from "./agy/session"
 import { content } from "./language-model/convert-message"
 import * as Stream from "./language-model/convert-stream"
+import { make as makeSystem } from "./language-model/system-prompt"
 import * as Usage from "./language-model/usage"
 import { build } from "./sync/checkpoints"
 import { boundary, decide } from "./sync/decide"
 import * as SessionRecord from "./sync/record"
-import { invocation, original, SERVER } from "./tools/names"
+import * as Names from "./tools/names"
 import { make as makePending, type Pending } from "./tools/pending"
 import { collect, type Result } from "./tools/result"
-import { serve } from "./tools/server"
+import { make as makeToolServer } from "./tools/server"
 
-export const IDLE_MS = 5 * 60_000
+// Only frees memory in the shared process. The next message reopens the conversation in milliseconds.
+export const IDLE_MS = 30 * 60_000
 // Antigravity fails an MCP call after exactly 180 seconds, but OpenCode tools can wait on the user for hours.
 export const PARK_MS = 165_000
 
 export interface Request {
-  // Only the chat itself has one. Side calls run in a throwaway process.
+  // Only the chat itself has one. Side calls run in a throwaway conversation.
   readonly sessionID?: string
   // The session OpenCode forked this one from, or the one a side call copies.
   readonly sourceID?: string
@@ -33,7 +37,7 @@ export interface Request {
   readonly model: string
   readonly effort?: string
   readonly mode: string
-  readonly system: string
+  readonly system: { readonly role?: string; readonly instructions?: string }
   readonly prompt: LanguageModelV3Prompt
   readonly tools: readonly LanguageModelV3FunctionTool[]
   readonly emit: (part: LanguageModelV3StreamPart) => void
@@ -47,12 +51,14 @@ export interface Dependencies {
   readonly permission: (input: { sessionID: string; agent: string; tool: ToolCall }) => Promise<Permission>
   readonly context: (model: string, size: number) => void
   readonly parkMs?: number
+  readonly hostIdleMs?: number
 }
 
 interface Live {
   readonly session: Session
   readonly pending: Pending
-  readonly close: () => void
+  // The name OpenCode's tools have in Antigravity.
+  readonly server: string
   readonly launch: string
   readonly native: Stream.Native
   readonly usage: Usage.Usage
@@ -78,7 +84,7 @@ interface Plan {
   readonly results?: ReadonlyMap<string, Result>
 }
 
-// Settings that need a new process to change. Model, effort and mode change on the running one.
+// Settings that need the conversation reopened to change. Model, effort and mode change on the open one.
 const launch = (request: Request) => JSON.stringify([request.system, request.tools])
 
 const warn = (error: unknown) => console.warn("Antigravity Agent:", error instanceof Error ? error.message : error)
@@ -89,6 +95,8 @@ export function make(deps: Dependencies) {
   const entries = new Map<string, Entry>()
   const temporary = new Set<Entry>()
   const records = SessionRecord.make(deps.storage, deps.directory)
+  const host = makeHost({ ...deps, idleMs: deps.hostIdleMs })
+  const toolServer = makeToolServer()
   let closed = false
 
   function entryFor(sessionID?: string) {
@@ -123,7 +131,7 @@ export function make(deps: Dependencies) {
     clearTimeout(live.park)
     await live.session.stop()
     live.pending.clear()
-    live.close()
+    toolServer.withdraw(live.server)
   }
 
   function arm(entry: Entry, delay = IDLE_MS) {
@@ -139,22 +147,20 @@ export function make(deps: Dependencies) {
   }
 
   async function open(entry: Entry, request: Request, source: Source): Promise<Live> {
-    const executable = deps.cli.which()
-    if (!executable) throw new Error("Install the Antigravity CLI and run `agy login` first")
     let session: Session | undefined
     const pending = makePending({ waiting: () => session?.toolsWaiting() })
-    const server = await serve(request.tools, (name, input) => pending.request(name, input))
+    const server = Names.server(request.sessionID ?? randomUUID(), request.tools)
+    const servers = await toolServer.offer(server, request.tools, (name, input) => pending.request(name, input))
     try {
       session = await start({
-        child: deps.cli.spawn(executable, ["acp"], deps.directory),
-        version: deps.version,
+        host,
         directory: deps.directory,
         source,
-        servers: server.servers,
-        system: request.system,
+        servers,
+        system: makeSystem(request.system, servers.length > 0 ? server : undefined),
         async permission(tool) {
           // OpenCode asks for its own tools when it runs them.
-          if (invocation(tool)?.server === SERVER) return "allow"
+          if (Names.own(tool, server)) return "allow"
           // A side call only writes text, such as a summary.
           if (!request.sessionID) return "deny"
           const decision = await deps.permission({ sessionID: request.sessionID, agent: entry.agent, tool })
@@ -168,17 +174,10 @@ export function make(deps: Dependencies) {
         },
       })
     } catch (error) {
-      server.close()
+      toolServer.withdraw(server)
       throw error
     }
-    return {
-      session,
-      pending,
-      close: server.close,
-      launch: launch(request),
-      native: new Map(),
-      usage: Usage.make(),
-    }
+    return { session, pending, server, launch: launch(request), native: new Map(), usage: Usage.make() }
   }
 
   const sourceRecord = async (sessionID: string) => entries.get(sessionID)?.record ?? (await records.get(sessionID))
@@ -200,7 +199,7 @@ export function make(deps: Dependencies) {
     const live = entry.live
     if (live) {
       // A change of agent, tools or instructions waits for an open turn to end. A step without tools (the step limit)
-      // does not, because the running process still offers them.
+      // does not, because the open conversation still offers them.
       const parked = live.waiting && live.session.running && request.tools.length > 0
       if (live.session.ended || (live.launch !== launch(request) && !parked)) await stop(entry)
     }
@@ -244,7 +243,7 @@ export function make(deps: Dependencies) {
 
     const input = content(request.prompt, start)
     const previous = session.restored ? (entry.record?.history ?? plan.history) : undefined
-    const stream = Stream.make(request.emit, live.native)
+    const stream = Stream.make(request.emit, live.native, live.server)
     const reply: Array<LanguageModelV3TextPart | LanguageModelV3ToolCallPart> = []
     let state: "failed" | "finished" | "parked" | "interrupted" = "failed"
     let messageID: string | undefined
@@ -308,9 +307,9 @@ export function make(deps: Dependencies) {
         }
         const update = event.update
         if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
-          const call = invocation(update)
-          if (call?.server === SERVER) {
-            const name = original(call.name, request.tools)
+          const call = Names.own(update, live.server)
+          if (call) {
+            const name = Names.original(call.name, request.tools, live.server)
             if (update.status === "failed") pending.drop(update.toolCallId)
             else if (name) pending.report(update.toolCallId, name, call.input)
           }
@@ -371,7 +370,7 @@ export function make(deps: Dependencies) {
         arm(entry)
       }).catch(warn)
     },
-    // Stops the process in the background. The conversation stays, so the next request resumes it.
+    // Closes the conversation in the background. It stays saved, so the next request resumes it.
     retire(sessionID: string) {
       const entry = entries.get(sessionID)
       if (entry && !entry.active) arm(entry, 0)
@@ -398,6 +397,10 @@ export function make(deps: Dependencies) {
       closed = true
       await Promise.all([...entries.values(), ...temporary].map(closeEntry))
       entries.clear()
+      await host.stop()
+      await toolServer.close()
     },
+    warm: () => host.warm(),
+    recycle: () => host.recycle(),
   }
 }

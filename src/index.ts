@@ -1,4 +1,5 @@
 import { Plugin } from "@opencode/plugin"
+import { createHash } from "node:crypto"
 import packageJson from "../package.json" with { type: "json" }
 import { real, type Interface as Cli } from "./agy/cli"
 import type { ToolCall } from "./agy/protocol"
@@ -12,6 +13,8 @@ import * as UsageCommand from "./usage-command"
 
 const { ID } = AntigravityProvider
 const TITLE_MS = 30_000
+// Projects that used Antigravity this recently start its process before the first message.
+const RECENT_MS = 7 * 24 * 60 * 60_000
 const MODES = new Set(["default", "accept-edits", "auto", "plan"])
 
 function parseModes(value: unknown): Record<string, string> {
@@ -55,6 +58,20 @@ export const make = (fake?: Cli) =>
         version: packageJson.version,
         context: catalog.context,
       })
+      const usedKey = `used/${createHash("sha256").update(ctx.location.directory).digest("hex").slice(0, 16)}`
+      let marked = 0
+      const run: typeof sessions.run = (request, signal) => {
+        // Hourly is precise enough.
+        if (Date.now() - marked > 60 * 60_000) {
+          marked = Date.now()
+          void ctx.storage.set(usedKey, marked).catch(() => {})
+        }
+        return sessions.run(request, signal)
+      }
+      // The first real message reports any problem.
+      const warm = () => void (cli.which() && sessions.warm().catch(() => {}))
+      const used = await ctx.storage.get(usedKey)
+      if (typeof used === "number" && Date.now() - used < RECENT_MS) warm()
       await Instructions.register(ctx, ID)
       await UsageCommand.register(ctx, cli)
 
@@ -64,7 +81,7 @@ export const make = (fake?: Cli) =>
           if (event.model.providerID !== ID) return
           event.sdk = {
             languageModel: (modelID: string) =>
-              makeModel(modelID, { provider: ID, run: sessions.run, mode: (agent) => modes[agent] ?? "default" }),
+              makeModel(modelID, { provider: ID, run, mode: (agent) => modes[agent] ?? "default" }),
           }
         },
         scope,
@@ -100,7 +117,7 @@ export const make = (fake?: Cli) =>
         },
         scope,
       )
-      // A finished subagent is rarely messaged again, so its process stops early unless its own work can still wake it.
+      // A finished subagent is rarely messaged again, so its conversation closes early unless its own work can still wake it.
       await ctx.session.hook("experimental.idle", async (event) => {
         if (event.background.length > 0) return
         const session = await ctx.session.get({ sessionID: event.sessionID }).catch(() => undefined)
@@ -113,6 +130,8 @@ export const make = (fake?: Cli) =>
             "session.execution.succeeded",
             "session.execution.failed",
             "session.execution.interrupted",
+            "session.created",
+            "session.model.selected",
             "session.deleted",
             "credential.switched",
           ],
@@ -120,11 +139,18 @@ export const make = (fake?: Cli) =>
         })
         for await (const event of events) {
           if (event.type === "session.deleted") await sessions.remove(event.data.sessionID)
-          // The user may have just signed in.
+          // The user may have just signed in, or switched account.
           else if (event.type === "credential.switched") {
-            if (event.data.integrationID === ID) void catalog.refresh()
-          }
-          else sessions.idle(event.data.sessionID)
+            if (event.data.integrationID !== ID) continue
+            void sessions.recycle()
+            void catalog.refresh()
+          } else if (event.type === "session.created") {
+            if (event.data.model?.providerID === ID && event.data.location.directory === ctx.location.directory) warm()
+          } else if (event.type === "session.model.selected") {
+            if (event.data.model.providerID !== ID) continue
+            const session = await ctx.session.get({ sessionID: event.data.sessionID }).catch(() => undefined)
+            if (session?.location.directory === ctx.location.directory) warm()
+          } else sessions.idle(event.data.sessionID)
         }
       })().catch((error) => {
         if (!lifetime.signal.aborted) console.warn("Antigravity Agent: event subscription stopped.", error)

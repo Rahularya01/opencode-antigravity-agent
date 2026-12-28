@@ -19,6 +19,7 @@ if (command === "conversations") {
   process.exit(0)
 }
 if (command !== "acp") process.exit(1)
+record({ method: "start", params: {} })
 
 const send = (message) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\n")
 const options = () => [
@@ -26,99 +27,78 @@ const options = () => [
   { id: "thought_level", currentValue: "high", options: [{ value: "low" }, { value: "high" }] },
   { id: "mode", currentValue: "default", options: [{ value: "default" }, { value: "plan" }] },
 ]
-let configOptions = options()
-let sessionId
-let server
-let turn
 let serial = 0
 const answers = new Map()
-const update = (update) => send({ method: "session/update", params: { sessionId, update } })
-const say = (text) => update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text }, messageId: `step-${++serial}` })
-const ask = (toolCall) =>
-  new Promise((resolve) => {
-    const id = `ask-${++serial}`
-    answers.set(id, resolve)
-    send({
-      id,
-      method: "session/request_permission",
-      params: { sessionId, toolCall, options: [{ kind: "allow_once", optionId: "allow" }, { kind: "reject_once", optionId: "deny" }] },
+const sessions = new Map()
+
+// One conversation. Several run side by side in one process.
+function open(sessionId, server) {
+  const s = { sessionId, server, configOptions: options(), turn: undefined }
+  const update = (update) => send({ method: "session/update", params: { sessionId, update } })
+  const say = (text) => update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text }, messageId: `step-${++serial}` })
+  const ask = (toolCall) =>
+    new Promise((resolve) => {
+      const id = `ask-${++serial}`
+      answers.set(id, resolve)
+      send({
+        id,
+        method: "session/request_permission",
+        params: { sessionId, toolCall, options: [{ kind: "allow_once", optionId: "allow" }, { kind: "reject_once", optionId: "deny" }] },
+      })
     })
-  })
 
-async function mcp(method, params, signal) {
-  const response = await fetch(server.url, {
-    method: "POST",
-    signal,
-    headers: { "Content-Type": "application/json", [server.headers[0].name]: server.headers[0].value },
-    body: JSON.stringify({ jsonrpc: "2.0", id: ++serial, method, params }),
-  })
-  const { result, error } = await response.json()
-  if (error) throw new Error(error.message)
-  return result
-}
-
-// Reports the call over ACP, makes it over MCP, then repeats the update, as Antigravity does.
-async function call(name, input, signal) {
-  const id = `call-${process.pid}-${++serial}`
-  const tool = { toolCallId: id, name: `mcp_opencode_${name}`, kind: "other", title: name, rawInput: { ...input, toolSummary: "Fixture" } }
-  update({ sessionUpdate: "tool_call", status: "in_progress", ...tool })
-  if ((await ask(tool)).optionId !== "allow") throw new Error("OpenCode tool was not allowed")
-  const result = await mcp("tools/call", { name, arguments: input }, signal)
-  update({ sessionUpdate: "tool_call_update", status: "completed", ...tool })
-  return result.content.map((part) => part.text ?? part.type).join("")
-}
-
-async function run(text, signal) {
-  const [verb, ...words] = text.split("\n")[0].split(" ")
-  if (verb === "quota") throw new Error("RESOURCE_EXHAUSTED: quota exceeded")
-  if (verb === "wait") {
-    say("Partial")
-    return new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason)))
+  async function mcp(method, params, signal) {
+    const response = await fetch(server.url, {
+      method: "POST",
+      signal,
+      headers: { "Content-Type": "application/json", [server.headers[0].name]: server.headers[0].value },
+      body: JSON.stringify({ jsonrpc: "2.0", id: ++serial, method, params }),
+    })
+    const { result, error } = await response.json()
+    if (error) throw new Error(error.message)
+    return result
   }
-  // Any OpenCode tool: `opencode read {"path":"a.txt"}`
-  if (verb === "opencode") return say(`Result: ${await call(words[0], JSON.parse(words.slice(1).join(" ")), signal)}`)
-  if (verb === "call") return say(`Result: ${await call("lookup", { q: words[0] }, signal)}`)
-  if (verb === "twice") {
-    const first = await call("lookup", { q: "1" }, signal)
-    return say(`Results: ${first} ${await call("lookup", { q: "2" }, signal)}`)
-  }
-  if (verb === "native") {
-    const tool = { toolCallId: `native-${++serial}`, name: "write_file", kind: "edit", title: "File a.txt", rawInput: { Path: words[0] ?? "a.txt", Content: "x" } }
-    update({ sessionUpdate: "tool_call", status: "pending", ...tool })
-    const outcome = await ask(tool)
-    update({ sessionUpdate: "tool_call_update", status: outcome.optionId === "allow" ? "completed" : "failed", ...tool })
-    return say(outcome.optionId ?? outcome.outcome)
-  }
-  say(`Echo: ${text.split("\n")[0]}`)
-}
 
-const methods = {
-  initialize: () => ({
-    protocolVersion: 1,
-    agentCapabilities: { mcpCapabilities: { http: true }, sessionCapabilities: { resume: {}, fork: {} } },
-  }),
-  async open(params, id) {
-    sessionId = id
-    configOptions = options()
-    server = params.mcpServers[0]
-    if (server) await mcp("tools/list", {})
-    return { sessionId, configOptions }
-  },
-  "session/new": (params) => methods.open(params, `agy-${process.pid}`),
-  "session/fork": (params) => methods.open(params, `fork-${process.pid}`),
-  "session/resume"(params) {
-    if (process.env.FIXTURE_LOST) throw new Error("Session not found")
-    return methods.open(params, params.sessionId)
-  },
-  "session/set_config_option"({ configId, value }) {
-    configOptions.find((option) => option.id === configId).currentValue = value
-    return { configOptions }
-  },
-  async "session/prompt"({ prompt }) {
+  // Reports the call over ACP, makes it over MCP, then repeats the update, as Antigravity does.
+  async function call(name, input, signal) {
+    const id = `call-${process.pid}-${++serial}`
+    const tool = { toolCallId: id, name: `mcp_${server.name}_${name}`, kind: "other", title: name, rawInput: { ...input, toolSummary: "Fixture" } }
+    update({ sessionUpdate: "tool_call", status: "in_progress", ...tool })
+    if ((await ask(tool)).optionId !== "allow") throw new Error("OpenCode tool was not allowed")
+    const result = await mcp("tools/call", { name, arguments: input }, signal)
+    update({ sessionUpdate: "tool_call_update", status: "completed", ...tool })
+    return result.content.map((part) => part.text ?? part.type).join("")
+  }
+
+  async function run(text, signal) {
+    const [verb, ...words] = text.split("\n")[0].split(" ")
+    if (verb === "quota") throw new Error("RESOURCE_EXHAUSTED: quota exceeded")
+    if (verb === "wait") {
+      say("Partial")
+      return new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason)))
+    }
+    // Any OpenCode tool: `opencode read {"path":"a.txt"}`
+    if (verb === "opencode") return say(`Result: ${await call(words[0], JSON.parse(words.slice(1).join(" ")), signal)}`)
+    if (verb === "call") return say(`Result: ${await call("lookup", { q: words[0] }, signal)}`)
+    if (verb === "twice") {
+      const first = await call("lookup", { q: "1" }, signal)
+      return say(`Results: ${first} ${await call("lookup", { q: "2" }, signal)}`)
+    }
+    if (verb === "native") {
+      const tool = { toolCallId: `native-${++serial}`, name: "write_file", kind: "edit", title: "File a.txt", rawInput: { Path: words[0] ?? "a.txt", Content: "x" } }
+      update({ sessionUpdate: "tool_call", status: "pending", ...tool })
+      const outcome = await ask(tool)
+      update({ sessionUpdate: "tool_call_update", status: outcome.optionId === "allow" ? "completed" : "failed", ...tool })
+      return say(outcome.optionId ?? outcome.outcome)
+    }
+    say(`Echo: ${text.split("\n")[0]}`)
+  }
+
+  s.prompt = async ({ prompt }) => {
     // A second prompt steers the running turn: the first ends and the second carries on.
-    if (turn) {
-      turn.handover()
-      return new Promise((resolve, reject) => turn.done.then(resolve, reject))
+    if (s.turn) {
+      s.turn.handover()
+      return new Promise((resolve, reject) => s.turn.done.then(resolve, reject))
     }
     const controller = new AbortController()
     const text = prompt.findLast((block) => block.type === "text").text
@@ -139,12 +119,41 @@ const methods = {
       },
     )
     const steered = Promise.withResolvers()
-    turn = { controller, done, handover: () => steered.resolve({ stopReason: "end_turn" }) }
-    const finished = done.finally(() => (turn = undefined))
+    s.turn = { controller, done, handover: () => steered.resolve({ stopReason: "end_turn" }) }
+    const finished = done.finally(() => (s.turn = undefined))
     finished.catch(() => {})
     return Promise.race([finished, steered.promise])
+  }
+  s.mcp = mcp
+  sessions.set(sessionId, s)
+  return s
+}
+
+async function start(sessionId, params) {
+  const s = open(sessionId, params.mcpServers[0])
+  if (s.server) await s.mcp("tools/list", {})
+  return { sessionId, configOptions: s.configOptions }
+}
+
+const methods = {
+  initialize: () => ({
+    protocolVersion: 1,
+    agentCapabilities: { mcpCapabilities: { http: true }, sessionCapabilities: { resume: {}, fork: {}, close: {} } },
+  }),
+  "session/new": (params) => start(`agy-${process.pid}-${++serial}`, params),
+  "session/fork": (params) => start(`fork-${process.pid}-${++serial}`, params),
+  "session/resume"(params) {
+    if (process.env.FIXTURE_LOST || /^0+-/.test(params.sessionId)) throw new Error("Session not found")
+    return start(params.sessionId, params)
   },
-  "session/cancel": () => turn?.controller.abort(new Error("cancelled")),
+  "session/close": ({ sessionId }) => (sessions.delete(sessionId), {}),
+  "session/set_config_option"({ sessionId, configId, value }) {
+    const { configOptions } = sessions.get(sessionId)
+    configOptions.find((option) => option.id === configId).currentValue = value
+    return { configOptions }
+  },
+  "session/prompt": (params) => sessions.get(params.sessionId).prompt(params),
+  "session/cancel": ({ sessionId }) => sessions.get(sessionId)?.turn?.controller.abort(new Error("cancelled")),
 }
 
 for await (const line of createInterface({ input: process.stdin })) {

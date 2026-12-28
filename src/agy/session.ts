@@ -1,18 +1,7 @@
-import type { ChildProcessWithoutNullStreams } from "node:child_process"
-import { connect, RpcError } from "./connection"
-import type {
-  ConfigOption,
-  ContentBlock,
-  Initialized,
-  McpServer,
-  PermissionRequest,
-  PromptResult,
-  SessionInfo,
-  ToolCall,
-  Update,
-} from "./protocol"
+import { RpcError } from "./connection"
+import { START_MS, type Host } from "./host"
+import type { ConfigOption, ContentBlock, McpServer, PermissionRequest, PromptResult, SessionInfo, ToolCall, Update } from "./protocol"
 
-const START_MS = 60_000
 const DRAIN_MS = 10_000
 
 export type Source =
@@ -29,8 +18,7 @@ export type Event =
 export type Permission = "allow" | "deny" | "cancel"
 
 export interface Options {
-  readonly child: ChildProcessWithoutNullStreams
-  readonly version: string
+  readonly host: Host
   readonly directory: string
   readonly source: Source
   readonly servers: readonly McpServer[]
@@ -57,12 +45,12 @@ interface Turn {
 
 export type Session = Awaited<ReturnType<typeof start>>
 
-// One `agy acp` process holding one Antigravity conversation.
+// One Antigravity conversation in the project's shared process.
 export async function start(options: Options) {
-  const { child, directory: cwd, source } = options
-  let id = ""
-  let config: readonly ConfigOption[] = []
+  const { directory: cwd, source, host } = options
+  const { rpc, listeners } = await host.get()
   let turn: Turn | undefined
+  let ended = false
 
   function finish(active: Turn, failure?: Error) {
     if (active.finished) return
@@ -70,6 +58,7 @@ export async function start(options: Options) {
     active.failure = failure
     active.drained.resolve()
     active.wake?.()
+    host.touch()
   }
 
   const push = (event: Event) => {
@@ -78,75 +67,56 @@ export async function start(options: Options) {
     turn.wake?.()
   }
 
-  const rpc = connect(child, {
-    notify(method, params) {
-      if (method !== "session/update" || params?.sessionId !== id || !params.update) return
-      const update: Update = params.update
-      if (update.sessionUpdate === "session_info_update") {
-        if (update.title) options.title(update.title)
-        return
-      }
-      push({ type: "update", update })
-    },
-    async request(method, params: PermissionRequest) {
-      if (method !== "session/request_permission") throw new Error(`Unsupported request: ${method}`)
-      const option = (kind: string) => params.options.find((item) => item.kind === kind)?.optionId
-      const decision = params.sessionId === id && turn && !turn.finished ? await options.permission(params.toolCall) : "deny"
-      const optionId = decision === "allow" ? option("allow_once") : option("reject_once")
-      if (decision === "cancel" || !optionId) return { outcome: { outcome: "cancelled" } }
-      return { outcome: { outcome: "selected", optionId } }
-    },
-    closed: (error) => turn && finish(turn, error),
-  })
-
-  async function initialize() {
-    const init = await rpc.request<Initialized>(
-      "initialize",
-      {
-        protocolVersion: 1,
-        clientCapabilities: {},
-        clientInfo: { name: "opencode-antigravity-agent", version: options.version },
-      },
-      START_MS,
-    )
-    const can = init.agentCapabilities
-    if (
-      init.protocolVersion !== 1 ||
-      !can?.mcpCapabilities?.http ||
-      !can.sessionCapabilities?.resume ||
-      !can.sessionCapabilities.fork
-    )
-      throw new Error("This Antigravity CLI is too old for OpenCode. Run `agy update`.")
+  async function open() {
     const input = {
       cwd,
       mcpServers: options.servers,
       _meta: { antigravity: { systemPrompt: { append: options.system } } },
     }
-    const open = (method: string, extra: object = {}) =>
-      rpc.request<SessionInfo>(method, { ...input, ...extra }, START_MS)
-    if (source.type === "new") return { info: await open("session/new"), restored: true }
+    const request = (method: string, extra: object = {}) =>
+      rpc.request<SessionInfo>(method, { ...input, ...extra }, START_MS).catch((error) => {
+        // No answer means the process is stuck, so the next attempt gets a new one.
+        if (!(error instanceof RpcError)) void host.recycle()
+        throw error
+      })
+    if (source.type === "new") return { info: await request("session/new"), restored: true }
     try {
-      if (source.type === "resume")
-        return { info: { sessionId: source.id, ...(await open("session/resume", { sessionId: source.id })) }, restored: true }
+      if (source.type === "resume") {
+        const info = await request("session/resume", { sessionId: source.id })
+        return { info: { ...info, sessionId: source.id }, restored: true }
+      }
       const _meta = { ...input._meta, jetbrains: { air: { fork: { messageId: source.messageID } } } }
-      return { info: await open("session/fork", { sessionId: source.id, _meta }), restored: true }
+      return { info: await request("session/fork", { sessionId: source.id, _meta }), restored: true }
     } catch (error) {
       // The conversation is gone or cannot be copied, so OpenCode's history starts a new one.
       if (!(error instanceof RpcError)) throw error
-      return { info: await open("session/new"), restored: false }
+      return { info: await request("session/new"), restored: false }
     }
   }
 
-  const opened = await initialize().catch(async (error) => {
-    await rpc.stop()
-    throw error
-  })
-  if (!opened.info.sessionId) {
-    await rpc.stop()
-    throw new Error("Antigravity did not return a conversation ID")
+  const opened = await open()
+  if (!opened.info.sessionId) throw new Error("Antigravity did not return a conversation ID")
+  const id = opened.info.sessionId
+  let config: readonly ConfigOption[] = opened.info.configOptions ?? []
+  const listener = {
+    busy: () => !!turn && !turn.finished,
+    update(update: Update) {
+      if (update.sessionUpdate !== "session_info_update") return push({ type: "update", update })
+      if (update.title) options.title(update.title)
+    },
+    async permission(params: PermissionRequest) {
+      const option = (kind: string) => params.options.find((item) => item.kind === kind)?.optionId
+      const decision = turn && !turn.finished ? await options.permission(params.toolCall) : "deny"
+      const optionId = decision === "allow" ? option("allow_once") : option("reject_once")
+      if (decision === "cancel" || !optionId) return { outcome: { outcome: "cancelled" } }
+      return { outcome: { outcome: "selected", optionId } }
+    },
+    closed(error: Error) {
+      ended = true
+      if (turn) finish(turn, error)
+    },
   }
-  id = opened.info.sessionId
-  config = opened.info.configOptions ?? []
+  listeners.set(id, listener)
 
   async function select(configId: string, value: string) {
     const option = config.find((item) => item.id === configId)
@@ -174,7 +144,7 @@ export async function start(options: Options) {
     // False when Antigravity could not restore the conversation and started an empty one.
     restored: opened.restored,
     get ended() {
-      return rpc.closed !== undefined
+      return ended || rpc.closed !== undefined
     },
     get running() {
       return !!turn && !turn.finished
@@ -212,13 +182,22 @@ export async function start(options: Options) {
       const active = turn
       if (!active || active.finished) return
       rpc.notify("session/cancel", { sessionId: id })
-      const timer = setTimeout(() => void rpc.stop(), DRAIN_MS)
+      const timer = setTimeout(() => {
+        // Other sessions share the process, so give up on this turn alone and replace the process once they are done.
+        ended = true
+        finish(active, new Error("Antigravity did not stop its turn"))
+        void host.recycle()
+      }, DRAIN_MS)
       await active.drained.promise
       clearTimeout(timer)
     },
     async stop() {
-      if (turn && !turn.finished) await this.cancel()
-      await rpc.stop()
+      await this.cancel()
+      ended = true
+      // A newer opening of the same conversation may already be listening.
+      if (listeners.get(id) !== listener) return
+      listeners.delete(id)
+      if (!rpc.closed) await rpc.request("session/close", { sessionId: id }, DRAIN_MS).catch(() => {})
     },
   }
 }

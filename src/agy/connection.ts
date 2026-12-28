@@ -10,8 +10,6 @@ export class RpcError extends Error {
   }
 }
 
-export const SESSION_NOT_FOUND = -32002
-
 export interface Handlers {
   readonly notify: (method: string, params: any) => void
   // Requests from Antigravity. Anything it throws answers with an error.

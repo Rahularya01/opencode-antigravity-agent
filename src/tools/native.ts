@@ -1,7 +1,7 @@
 // Antigravity's own tools: how they look in OpenCode, and which OpenCode permission each one needs.
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import type { ToolCall } from "../agy/protocol"
-import { invocation, record, SERVER } from "./names"
+import { lazy, record } from "./names"
 
 export interface Card {
   readonly name: string
@@ -147,7 +147,7 @@ export function card(call: ToolCall): Card {
       return { name: "subagent", input: { agent: agent ?? "Antigravity", description: summary } }
     case "mcp": {
       // The arguments of someone else's server can hold secrets, so the card leaves them out.
-      const target = invocation(call)
+      const target = lazy(call)
       if (target) return { name: `${target.server}_${target.name}`, input: { title: call.title } }
     }
   }
@@ -193,8 +193,8 @@ export function asks(call: ToolCall, directory: string): Ask[] {
     case "subagent":
       return [one("subagent", agent ?? "Antigravity")]
     case "mcp": {
-      const target = invocation(call)
-      if (target && target.server !== SERVER) return [one(`${target.server}_${target.name}`, "*")]
+      const target = lazy(call)
+      if (target) return [one(`${target.server}_${target.name}`, "*")]
       break
     }
     case "read":
