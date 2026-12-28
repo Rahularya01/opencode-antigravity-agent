@@ -1,154 +1,140 @@
-import { Plugin, Provider, Model } from "@opencode/plugin"
-import type { LanguageModelV3, LanguageModelV3StreamPart } from "@ai-sdk/provider"
-import { randomUUID } from "node:crypto"
-import { catalog, discover, runTurn } from "./acp"
-import { activityStream, mcpInvocation } from "./activity"
-import { blocks, type Block } from "./context"
-import { bridge } from "./mcp"
+import { Plugin } from "@opencode/plugin"
+import packageJson from "../package.json" with { type: "json" }
+import { real, type Interface as Cli } from "./agy/cli"
+import type { ToolCall } from "./agy/protocol"
+import type { Permission } from "./agy/session"
+import * as Instructions from "./instructions"
+import { AGENT_HEADER, FORK_HEADER, KIND_HEADER, make as makeModel } from "./language-model/model"
+import * as AntigravityProvider from "./provider"
+import { make as makeSessions } from "./sessions"
+import { asks } from "./tools/native"
+import * as UsageCommand from "./usage-command"
 
-const id = Provider.ID.make("antigravity-agent")
-const scope = {providerID:id}
-const name = "Antigravity Agent"
-const pkg = "@local/antigravity-acp"
-const header = "x-antigravity-turn"
-const unsupported = "Antigravity accepts one direct user message at a time. Start a new text turn in the main chat."
-type Ticket = {sessionID:string; agent:string; model:string; effort?:string; messageID:string; prompt:Block[]}
+const { ID } = AntigravityProvider
+const TITLE_MS = 30_000
+const MODES = new Set(["default", "accept-edits", "auto", "plan"])
 
-export default Plugin.define({
-  id:"local.provider.antigravity",
-  async setup(ctx) {
-    const lifetime = new AbortController()
-    const cwd = ctx.location.directory
-    const admissions = new Map<string,string>()
-    const tickets = new Map<string,Ticket>()
-    const busy = new Set<string>()
-    let models = catalog("")
-    await ctx.integration.transform(editor=>{
-      editor.update(id, integration=>{ integration.name = name })
-      editor.method.update({integrationID:id,method:{type:"external",id:"agy-login",label:"Antigravity CLI · agy login"}})
-    })
-    await ctx.provider.transform(editor=>{
-      editor.add({
-        info:{...Provider.Info.empty(id),name,package:"aisdk:"+pkg,activation:models.size ? "enabled":"auto"},
-        models:Array.from(models,([key,model])=>({
-          ...Model.Info.default(id,Model.ID.make(key)),name:model.name,
-          capabilities:{tools:true,input:["text","image","pdf","audio"],output:["text"]},
-          limit:{context:1_000_000,output:0},cost:[],
-          variants:model.efforts.map(effort=>({id:Model.VariantID.make(effort),settings:{effort}}))
-        }))
-      })
-    })
-    async function refresh() {
-      try { models = await discover(lifetime.signal) } catch { models = catalog("") }
-      if (lifetime.signal.aborted) return
-      await ctx.provider.reload()
-      const connection = await ctx.integration.connection.active(id)
-      if (connection) await ctx.integration.connection.status({integrationID:id,connection,status:models.size ?
-        undefined : {status:"needs_auth",message:"Install Google Antigravity CLI, run agy login, then /reload."}})
-    }
-    // Retain only admission IDs, never text from unrelated providers. A session
-    // snapshot alone cannot authorize another turn after a retry or a reload.
-    await ctx.session.hook("prompt",e=>{
-      if (admissions.size>=1024) admissions.delete(admissions.keys().next().value!)
-      admissions.set(e.messageID,e.sessionID)
-    })
-    await ctx.session.hook("title",async e=>{
-      const messages = await ctx.session.context({sessionID:e.sessionID})
-      const first = messages.find(m=>m.type==="user")
-      e.result=first?.text.trim().split(/\r?\n/)[0].slice(0,72) || "Antigravity chat"
-    },scope)
-    await ctx.session.hook("compaction",()=>{
-      throw new Error("Antigravity manages its own context. Start a new chat instead of compacting OpenCode history.")
-    },scope)
-    await ctx.session.hook("retry",e=>{e.decision={retry:false}},scope)
-    await ctx.session.hook("context",e=>{ e.tools={} },scope)
-    await ctx.session.hook("model.request",async e=>{
-      if (e.kind!=="primary") throw new Error(`Unsupported Antigravity request: ${e.kind}.`)
-      const {sessionID,agent,model} = e
-      const session = await ctx.session.get({sessionID})
-      if (session.parentID || session.model?.providerID!==id || session.model.id!==model.id)
-        throw new Error("Select Antigravity Agent in a top-level OpenCode session.")
-      const history = await ctx.session.context({sessionID})
-      let n=history.length-1
-      if (history[n]?.type==="assistant") n--
-      while (history[n]?.type==="skill") n--
-      const user=history[n]
-      if (user?.type!=="user") throw new Error(`Expected a direct user message; received ${user?.type ?? "no message"}.`)
-      if (admissions.get(user.id)!==sessionID) throw new Error("This user message is no longer pending. Send a fresh message.")
-      if (busy.has(sessionID)) throw new Error("Antigravity is already working in this session.")
-      admissions.delete(user.id)
-      if (user.agents?.length) throw new Error("OpenCode agent mentions cannot run in an Antigravity conversation.")
-      const prompt=blocks(user,user.skills?.length ? (await ctx.skill.list()).data : [])
-      const key = randomUUID()
-      tickets.set(key,{sessionID,agent,model:model.id,effort:model.variant,messageID:user.id,prompt})
-      e.headers[header]=key
-      setTimeout(()=>tickets.delete(key),60_000).unref()
-    },scope)
-    await ctx.permission.hook("evaluate",e=>{
-      if (e.action==="antigravity.approve" && e.effect==="allow") e.effect="ask"
-    })
-    function language(modelId:string):LanguageModelV3 {
-      return {
-        specificationVersion:"v3",provider:id,modelId,supportedUrls:{},
-        async doGenerate(){ throw new Error(unsupported) },
-        async doStream(options) {
-          const key = options.headers?.[header] ?? ""
-          const ticket = tickets.get(key)
-          tickets.delete(key)
-          if (!ticket) throw new Error(key ? "Antigravity turn expired or already used." : unsupported)
-          if (ticket.model!==modelId || busy.has(ticket.sessionID)) throw new Error("Antigravity model changed or session already busy.")
-          const {sessionID,messageID,prompt,agent,effort} = ticket
-          const record = `chat/${sessionID}`
-          const cancel = new AbortController()
-          const signal = AbortSignal.any([lifetime.signal,cancel.signal,...(options.abortSignal?[options.abortSignal]:[])])
-          busy.add(sessionID)
-          const stream = new ReadableStream<LanguageModelV3StreamPart>({
-            async start(out) {
-              let mcp:Awaited<ReturnType<typeof bridge>>|undefined
-              try {
-                const saved = await ctx.storage.get(record)
-                const state = saved && typeof saved==="object" && !Array.isArray(saved) ? saved as Record<string,unknown> : undefined
-                if (state?.messageID===messageID) throw new Error("This Antigravity turn has already been sent.")
-                const prior = state?.cwd===cwd && typeof state.sessionId==="string" ? state.sessionId : undefined
-                out.enqueue({type:"stream-start",warnings:[]})
-                const activity = activityStream(part=>out.enqueue(part))
-                mcp=await bridge(ctx,{sessionID,messageID,agent,signal})
-                const usage = await runTurn({
-                  cwd,prior,model:modelId,effort,mode:agent==="plan"?"plan":"default",prompt,signal,servers:mcp.servers,
-                  remember:sessionId=>ctx.storage.set(record,{cwd,sessionId,messageID}),
-                  permission:(detail,tool)=>{
-                    const call=mcpInvocation(tool)
-                    if (call && mcp?.names.has(call.name)) return ctx.permission.assert({
-                      sessionID,agent,action:call.name,resources:["*"],save:[],metadata:{input:call.input}
-                    })
-                    return ctx.permission.assert({sessionID,agent,action:"antigravity.approve",resources:[detail],save:[]})
-                  },
-                  emit:activity.text,tool:activity.tool
-                })
-                activity.finish()
-                out.enqueue({type:"finish",finishReason:{unified:"stop",raw:"end_turn"},usage:{
-                  inputTokens:{total:usage?.inputTokens,noCache:undefined,cacheRead:undefined,cacheWrite:undefined},
-                  outputTokens:{total:usage?.outputTokens,text:undefined,reasoning:undefined}
-                }})
-                out.close()
-              } catch(error) { out.error(error) }
-              finally { mcp?.close(); busy.delete(sessionID) }
-            },
-            cancel(){cancel.abort()}
-          })
-          return {stream}
+function parseModes(value: unknown): Record<string, string> {
+  // Antigravity's plan mode backs up the limits of OpenCode's Plan agent.
+  const modes: Record<string, string> = { plan: "plan" }
+  if (!value || typeof value !== "object") return modes
+  for (const [agent, mode] of Object.entries(value)) {
+    if (!MODES.has(mode)) throw new Error(`Antigravity mode for "${agent}" must be one of ${[...MODES].join(", ")}`)
+    modes[agent] = mode
+  }
+  return modes
+}
+
+// Tests pass a fake `agy` here.
+export const make = (fake?: Cli) =>
+  Plugin.define({
+    id: "local.provider.antigravity",
+    async setup(ctx) {
+      const lifetime = new AbortController()
+      const modes = parseModes(ctx.options.modes)
+      const cli = fake ?? real(typeof ctx.options.executable === "string" ? ctx.options.executable : undefined)
+      const scope = { providerID: ID }
+
+      async function permission(input: { sessionID: string; agent: string; tool: ToolCall }): Promise<Permission> {
+        try {
+          for (const ask of asks(input.tool, ctx.location.directory))
+            await ctx.permission.assert({ sessionID: input.sessionID, agent: input.agent || undefined, ...ask } as never)
+          return "allow"
+        } catch (error) {
+          // A rule or a rejection with feedback refuses one call. A plain rejection stops the turn.
+          return (error as { _tag?: string } | undefined)?._tag === "Tool.Error" ? "deny" : "cancel"
         }
       }
-    }
-    await ctx.aisdk.hook("sdk",event=>{
-      if (event.model.providerID===id) event.sdk={languageModel:language}
-    },scope)
-    await refresh()
-    void (async()=>{
-      for await (const event of ctx.event.subscribe({types:["session.deleted"],signal:lifetime.signal})) {
-        await ctx.storage.remove(`chat/${event.data.sessionID}`)
+
+      const catalog = await AntigravityProvider.register(ctx, cli, lifetime.signal)
+      const sessions = makeSessions({
+        cli,
+        permission,
+        storage: ctx.storage,
+        directory: ctx.location.directory,
+        version: packageJson.version,
+        context: catalog.context,
+      })
+      await Instructions.register(ctx, ID)
+      await UsageCommand.register(ctx, cli)
+
+      await ctx.aisdk.hook(
+        "sdk",
+        (event) => {
+          if (event.model.providerID !== ID) return
+          event.sdk = {
+            languageModel: (modelID: string) =>
+              makeModel(modelID, { provider: ID, run: sessions.run, mode: (agent) => modes[agent] ?? "default" }),
+          }
+        },
+        scope,
+      )
+      await ctx.session.hook(
+        "model.request",
+        async (event) => {
+          event.headers[KIND_HEADER] = event.kind
+          event.headers[AGENT_HEADER] = event.agent
+          if (event.kind !== "primary") return
+          const session = await ctx.session.get({ sessionID: event.sessionID })
+          if (session.fork) event.headers[FORK_HEADER] = session.fork.sessionID
+        },
+        scope,
+      )
+      // Antigravity already retries API failures. Replaying the turn here would spend the quota twice.
+      await ctx.session.hook(
+        "retry",
+        (event) => {
+          event.decision = { retry: false }
+        },
+        scope,
+      )
+      // Antigravity names its conversations at no extra cost.
+      await ctx.session.hook(
+        "title",
+        async (event) => {
+          const title = await sessions.title(event.sessionID, TITLE_MS)
+          if (title) return void (event.result = title)
+          const messages = await ctx.session.context({ sessionID: event.sessionID })
+          const first = messages.find((message) => message.type === "user")
+          event.result = first?.text.trim().split(/\r?\n/)[0]?.slice(0, 72) || "Antigravity chat"
+        },
+        scope,
+      )
+      // A finished subagent is rarely messaged again, so its process stops early unless its own work can still wake it.
+      await ctx.session.hook("experimental.idle", async (event) => {
+        if (event.background.length > 0) return
+        const session = await ctx.session.get({ sessionID: event.sessionID }).catch(() => undefined)
+        if (session?.parentID) sessions.retire(event.sessionID)
+      })
+
+      void (async () => {
+        const events = ctx.event.subscribe({
+          types: [
+            "session.execution.succeeded",
+            "session.execution.failed",
+            "session.execution.interrupted",
+            "session.deleted",
+            "credential.switched",
+          ],
+          signal: lifetime.signal,
+        })
+        for await (const event of events) {
+          if (event.type === "session.deleted") await sessions.remove(event.data.sessionID)
+          // The user may have just signed in.
+          else if (event.type === "credential.switched") {
+            if (event.data.integrationID === ID) void catalog.refresh()
+          }
+          else sessions.idle(event.data.sessionID)
+        }
+      })().catch((error) => {
+        if (!lifetime.signal.aborted) console.warn("Antigravity Agent: event subscription stopped.", error)
+      })
+
+      return async () => {
+        lifetime.abort()
+        await sessions.close()
       }
-    })().catch(()=>{if (!lifetime.signal.aborted) console.warn("Antigravity session cleanup subscription stopped.")})
-    return ()=>{lifetime.abort();tickets.clear();admissions.clear()}
-  }
-})
+    },
+  })
+
+export default make()

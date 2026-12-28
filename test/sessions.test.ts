@@ -1,0 +1,277 @@
+import type { LanguageModelV3Prompt, LanguageModelV3StreamPart } from "@ai-sdk/provider"
+import { afterEach, expect, test } from "bun:test"
+import { spawn } from "node:child_process"
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import type { Permission } from "../src/agy/session"
+import { make, type Request, type Sessions } from "../src/sessions"
+
+const fixture = join(import.meta.dir, "fixture.mjs")
+const cleanups: Array<() => Promise<void> | void> = []
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0).reverse()) await cleanup()
+})
+
+const tool = {
+  type: "function" as const,
+  name: "lookup",
+  description: "Look something up",
+  inputSchema: { type: "object" as const, properties: { q: { type: "string" as const } } },
+}
+
+function setup(input: { parkMs?: number; permission?: Permission; storage?: Map<string, any>; env?: Record<string, string> } = {}) {
+  const folder = mkdtempSync(join(tmpdir(), "agy-agent-"))
+  const log = join(folder, "log.jsonl")
+  const env = { ...process.env, FIXTURE_LOG: log, ...input.env }
+  const storage = input.storage ?? new Map<string, any>()
+  const asked: unknown[] = []
+  const sessions: Sessions = make({
+    version: "0",
+    directory: folder,
+    parkMs: input.parkMs,
+    context: () => {},
+    permission: async (request) => {
+      asked.push(request.tool.name)
+      return input.permission ?? "allow"
+    },
+    storage: {
+      get: async (key: string) => storage.get(key),
+      set: async (key: string, value: unknown) => void storage.set(key, value),
+      remove: async (key: string) => void storage.delete(key),
+    } as never,
+    cli: {
+      which: () => fixture,
+      spawn: (_, args, cwd) => spawn(process.execPath, [fixture, ...args], { cwd, env, stdio: "pipe" }),
+      run: (_, args) =>
+        new Promise((resolve) => spawn(process.execPath, [fixture, ...args], { env }).on("close", () => resolve(""))),
+    },
+  })
+  cleanups.push(async () => {
+    await sessions.close()
+    rmSync(folder, { recursive: true, force: true })
+  })
+  const calls = () =>
+    existsSync(log)
+      ? readFileSync(log, "utf8").trim().split("\n").map((line) => JSON.parse(line) as { method: string; params: any })
+      : []
+  return {
+    sessions,
+    storage,
+    asked,
+    methods: () => calls().map((call) => call.method).filter((method) => /new|resume|fork|prompt|cancel|clean/.test(method)),
+    prompts: () => calls().flatMap((call) => (call.method === "session/prompt" ? [JSON.stringify(call.params.prompt)] : [])),
+    calls,
+    async run(prompt: LanguageModelV3Prompt, request: Partial<Request> = {}, signal = new AbortController().signal) {
+      const parts: LanguageModelV3StreamPart[] = []
+      await sessions.run(
+        {
+          sessionID: "ses_1",
+          agent: "build",
+          model: "example",
+          mode: "default",
+          system: "system",
+          prompt,
+          tools: [tool],
+          emit: (part) => parts.push(part),
+          ...request,
+        },
+        signal,
+      )
+      return parts
+    },
+  }
+}
+
+const user = (text: string) => ({ role: "user" as const, content: [{ type: "text" as const, text }] })
+const assistant = (text: string) => ({ role: "assistant" as const, content: [{ type: "text" as const, text }] })
+const text = (parts: LanguageModelV3StreamPart[]) =>
+  parts.flatMap((part) => (part.type === "text-delta" ? [part.delta] : [])).join("")
+const finish = (parts: LanguageModelV3StreamPart[]) => parts.find((part) => part.type === "finish")!
+const callsOf = (parts: LanguageModelV3StreamPart[]) => parts.filter((part) => part.type === "tool-call")
+
+// The messages OpenCode adds after running a step's tool calls.
+function ran(parts: LanguageModelV3StreamPart[], value: string): LanguageModelV3Prompt {
+  const calls = callsOf(parts)
+  return [
+    {
+      role: "assistant",
+      content: [
+        ...(text(parts) ? [{ type: "text" as const, text: text(parts) }] : []),
+        ...calls.map((call) => ({
+          type: "tool-call" as const,
+          toolCallId: call.toolCallId,
+          toolName: call.toolName,
+          input: JSON.parse(call.input),
+        })),
+      ],
+    },
+    {
+      role: "tool",
+      content: calls.map((call) => ({
+        type: "tool-result" as const,
+        toolCallId: call.toolCallId,
+        toolName: call.toolName,
+        output: { type: "text" as const, value },
+      })),
+    },
+  ]
+}
+
+test("keeps one process and sends only the new message", async () => {
+  const t = setup()
+  const first = await t.run([user("hello")])
+  expect(text(first)).toBe("Echo: hello")
+  expect(finish(first).finishReason.unified).toBe("stop")
+  expect(finish(first).usage.inputTokens).toEqual({ total: 950, noCache: 100, cacheRead: 850, cacheWrite: 0 })
+  expect(finish(first).usage.outputTokens).toEqual({ total: 50, reasoning: 20, text: 30 })
+  await t.run([user("hello"), assistant("Echo: hello"), user("again")])
+  expect(t.methods()).toEqual(["session/new", "session/prompt", "session/prompt"])
+  expect(t.prompts()[1]).toBe(JSON.stringify([{ type: "text", text: "again" }]))
+  expect(await t.sessions.title("ses_1", 10)).toBe("Fixture title")
+})
+
+test("hands a tool to OpenCode and continues the same turn with its result", async () => {
+  const t = setup()
+  const prompt: LanguageModelV3Prompt = [user("twice")]
+  const first = await t.run(prompt)
+  expect(finish(first).finishReason.unified).toBe("tool-calls")
+  expect(callsOf(first)).toMatchObject([{ toolName: "lookup", input: '{"q":"1"}' }])
+  expect(callsOf(first)[0]!.providerExecuted).toBeUndefined()
+  prompt.push(...ran(first, "A"))
+  const second = await t.run(prompt)
+  expect(callsOf(second)).toMatchObject([{ toolName: "lookup", input: '{"q":"2"}' }])
+  prompt.push(...ran(second, "B"))
+  expect(text(await t.run(prompt))).toBe("Results: A B")
+  expect(t.methods()).toEqual(["session/new", "session/prompt"])
+  // OpenCode asks for permission itself when it runs the tool.
+  expect(t.asked).toEqual([])
+})
+
+test("a message sent while tools run steers the open turn", async () => {
+  const t = setup()
+  const first = await t.run([user("call x")])
+  const last = await t.run([user("call x"), ...ran(first, "A"), user("also this")])
+  expect(text(last)).toBe("Result: A")
+  expect(t.prompts()[1]).toContain("also this")
+})
+
+test("a tool slower than the MCP limit is delivered in a new prompt", async () => {
+  const t = setup({ parkMs: 50 })
+  const first = await t.run([user("call x")])
+  await Bun.sleep(300)
+  expect(t.methods()).toEqual(["session/new", "session/prompt", "session/cancel"])
+  const last = await t.run([user("call x"), ...ran(first, "LATE")])
+  expect(finish(last).finishReason.unified).toBe("stop")
+  expect(t.methods()).toEqual(["session/new", "session/prompt", "session/cancel", "session/prompt"])
+  expect(t.prompts()[1]).toContain("LATE")
+  expect(t.prompts()[1]).toContain("did not cancel")
+})
+
+test("OpenCode stopping during a tool ends the turn at once", async () => {
+  const t = setup()
+  const first = await t.run([user("call x")])
+  t.sessions.idle("ses_1")
+  const next = await t.run([user("call x"), ...ran(first, "stopped"), user("new plan")])
+  expect(text(next)).toBe("Echo: new plan")
+  expect(t.methods()).toEqual(["session/new", "session/prompt", "session/cancel", "session/prompt"])
+})
+
+test("an interrupt cancels the turn and keeps the conversation", async () => {
+  const t = setup()
+  const abort = new AbortController()
+  const running = t.run([user("wait")], {}, abort.signal)
+  while (!t.methods().includes("session/prompt")) await Bun.sleep(10)
+  abort.abort()
+  expect(running).rejects.toThrow()
+  await running.catch(() => {})
+  expect(text(await t.run([user("wait"), assistant("Partial"), user("go on")]))).toBe("Echo: go on")
+  expect(t.methods()).toEqual(["session/new", "session/prompt", "session/cancel", "session/prompt"])
+  expect(t.prompts()[1]).not.toContain("Partial")
+})
+
+test("an undo forks at the last shared turn", async () => {
+  const t = setup()
+  const one: LanguageModelV3Prompt = [user("one")]
+  await t.run(one)
+  const two: LanguageModelV3Prompt = [...one, assistant("Echo: one"), user("two")]
+  await t.run(two)
+  await t.run([...one, assistant("Echo: one"), user("other")])
+  expect(t.methods()).toEqual(["session/new", "session/prompt", "session/prompt", "session/fork", "session/prompt"])
+  const fork = t.calls().find((call) => call.method === "session/fork")!
+  expect(fork.params._meta.jetbrains.air.fork.messageId).toBe("step-2")
+  expect(t.prompts()[2]).toBe(JSON.stringify([{ type: "text", text: "other" }]))
+})
+
+test("an edit without a shared turn rebuilds from OpenCode's history", async () => {
+  const t = setup()
+  await t.run([user("one")])
+  await t.run([user("changed"), assistant("Something else"), user("next")])
+  expect(t.methods()).toEqual(["session/new", "session/prompt", "session/new", "session/prompt"])
+  expect(t.prompts()[1]).toContain("<conversation-checkpoint>")
+  expect(t.prompts()[1]).toContain("Something else")
+})
+
+test("resumes after a restart, and rebuilds when Antigravity lost the conversation", async () => {
+  const storage = new Map<string, any>()
+  const first = setup({ storage })
+  await first.run([user("one")])
+  await first.sessions.close()
+  const saved = storage.get("sessions/ses_1")
+  const prompt = [user("one"), assistant("Echo: one"), user("two")]
+
+  // A record from another folder must not be reused.
+  const moved = setup({ storage })
+  await moved.run(prompt)
+  expect(moved.methods()[0]).toBe("session/new")
+
+  const lost = setup({ storage, env: { FIXTURE_LOST: "1" } })
+  storage.set("sessions/ses_1", { ...saved, directory: moved.storage.get("sessions/ses_1").directory })
+  await lost.run(prompt)
+  expect(lost.methods()).toEqual(["session/new", "session/prompt"])
+  expect(lost.prompts()[0]).toContain("Echo: one")
+})
+
+test("a change of instructions resumes in a new process", async () => {
+  const t = setup()
+  await t.run([user("one")])
+  await t.run([user("one"), assistant("Echo: one"), user("two")], { system: "another role" })
+  expect(t.methods()).toEqual(["session/new", "session/prompt", "session/resume", "session/prompt"])
+})
+
+test("a side call runs in a copy that is deleted afterwards", async () => {
+  const t = setup()
+  await t.run([user("one")])
+  const history = [user("one"), assistant("Echo: one")]
+  expect(text(await t.run([...history, user("summarize")], { sessionID: undefined, sourceID: "ses_1" }))).toBe("Echo: summarize")
+  while (!t.methods().includes("clean")) await Bun.sleep(10)
+  expect(t.methods()).toEqual(["session/new", "session/prompt", "session/fork", "session/prompt", "clean"])
+  // The chat's own conversation is untouched.
+  await t.run([...history, user("two")])
+  expect(t.methods().at(-1)).toBe("session/prompt")
+})
+
+test.each([
+  ["allow", "allow", false],
+  ["deny", "deny", true],
+] as const)("Antigravity's own tools ask OpenCode first: %s", async (permission, reply, isError) => {
+  const t = setup({ permission })
+  const parts = await t.run([user("native")])
+  expect(t.asked).toEqual(["write_file"])
+  expect(callsOf(parts)).toMatchObject([{ toolName: "patch", providerExecuted: true }])
+  expect(parts.find((part) => part.type === "tool-result")).toMatchObject({ isError })
+  expect(text(parts)).toBe(reply)
+})
+
+test("a plain rejection stops the turn", async () => {
+  const t = setup({ permission: "cancel" })
+  await t.run([user("native")])
+  expect(t.methods()).toContain("session/cancel")
+})
+
+test("a failed prompt surfaces its error and the next one starts clean", async () => {
+  const t = setup()
+  expect(t.run([user("quota")])).rejects.toThrow("RESOURCE_EXHAUSTED")
+  await Bun.sleep(200)
+  expect(text(await t.run([user("quota"), user("hello")]))).toBe("Echo: hello")
+})

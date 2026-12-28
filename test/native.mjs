@@ -1,55 +1,78 @@
-// Exercise the installed OpenCode CLI with a disposable plugin and synthetic
-// conversation. The fixture has no access to an Antigravity transport.
-import { spawnSync } from "node:child_process"
-import { mkdtempSync, readFileSync, writeFileSync, rmSync, existsSync } from "node:fs"
-import { tmpdir } from "node:os"
-import { join, resolve } from "node:path"
-import { fileURLToPath } from "node:url"
+// Runs the installed OpenCode with this plugin and a scripted `agy`. No account, model or user data is involved.
+//   node test/native.mjs [path to opencode]
 import assert from "node:assert/strict"
+import { spawnSync } from "node:child_process"
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { fileURLToPath, pathToFileURL } from "node:url"
 
-const root=fileURLToPath(new URL("../",import.meta.url))
-const dir=mkdtempSync(join(tmpdir(),"oc-acp-test-"))
-const log=join(dir,"requests.jsonl")
-const fixture=JSON.stringify(join(root,"test","fixture.mjs"))
-const cli=process.argv[2] || "opencode"
-try {
-  const copy = file=>readFileSync(join(root,"src",file),"utf8")
-  const acp=copy("acp.ts").replace("execFile)(executable, args,",`execFile)(${JSON.stringify(process.execPath)}, [${fixture},...args],`)
-    .replace('spawn(executable, ["acp"]',`spawn(${JSON.stringify(process.execPath)}, [${fixture},"acp"]`)
-  assert(!acp.includes("spawn(executable") && !acp.includes("execFile)(executable"))
-  writeFileSync(join(dir,"acp.ts"),acp)
-  writeFileSync(join(dir,"activity.ts"),copy("activity.ts"))
-  writeFileSync(join(dir,"mcp.ts"),copy("mcp.ts"))
-  writeFileSync(join(dir,"context.ts"),copy("context.ts"))
-  writeFileSync(join(dir,"index.ts"),copy("index.ts"))
-  writeFileSync(join(dir,"opencode.json"),JSON.stringify({plugins:["./"],mcp:{servers:{
-    example:{type:"local",command:[process.execPath,join(root,"test","example-mcp.mjs")]}
-  }},permissions:[{action:"example_check",resource:"*",effect:"allow"}]}))
-  writeFileSync(join(dir,"note.txt"),"ATTACHED_FILE_OK")
-  writeFileSync(join(dir,"dot.png"),Buffer.from("iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAFElEQVR4nGNoIBEwjGoY1TB8NQAAJYSAEGy7FvQAAAAASUVORK5CYII=","base64"))
-  function invoke(prompt,session) {
-    const args=["run","--standalone","--archived","--format","json","--model","antigravity-agent/example#low",
-      ...(session?["--session",session,"--file",join(dir,"note.txt"),"--file",join(dir,"dot.png")]:[]),prompt]
-    const result=spawnSync(cli,args,{cwd:dir,env:{...process.env,FIXTURE_RECORD:log},encoding:"utf8",timeout:60000})
-    if (result.error) throw result.error
-    const output=result.stdout+result.stderr
-    if (result.status!==0 || !output.includes("ACP_OK")) throw Error(existsSync(log+".error")?readFileSync(log+".error","utf8"):output.slice(-1600))
-    assert(!output.includes("STALE_OUTPUT"))
-    assert(output.includes("fixture.md") && output.includes("fixture contents"),output.slice(-1800))
-    const sid=output.match(/ses_[a-zA-Z0-9]+/)?.[0]
-    assert(sid,"No OpenCode session ID")
-    return sid
+const root = fileURLToPath(new URL("../", import.meta.url))
+const home = realpathSync(mkdtempSync(join(tmpdir(), "oc-agy-test-")))
+const project = join(home, "project")
+const log = join(home, "log.jsonl")
+const agy = join(home, "agy")
+const env = { ...process.env, OPENCODE_AGY_PATH: agy, FIXTURE_LOG: log }
+for (const name of ["DATA", "CONFIG", "STATE", "CACHE"]) env[`XDG_${name}_HOME`] = join(home, name.toLowerCase())
+
+function run(prompt, ...args) {
+  const result = spawnSync(
+    process.argv[2] || "opencode",
+    ["run", "--standalone", "--format", "json", "--model", "antigravity-agent/example#low", ...args, prompt],
+    { cwd: project, env, encoding: "utf8", timeout: 90_000 },
+  )
+  if (result.error) throw result.error
+  const events = result.stdout.split("\n").filter((line) => line.startsWith("{")).map((line) => JSON.parse(line))
+  const failure = events.find((event) => event.type === "error")
+  assert(!failure && events.length > 0, JSON.stringify(failure) ?? result.stderr.slice(-2000))
+  return {
+    session: events[0].sessionID,
+    text: events.filter((event) => event.type === "text").map((event) => event.part.text).join(""),
+    tools: events.filter((event) => event.type === "tool_use").map((event) => event.part),
   }
-  const sid=invoke("first")
-  assert.equal(invoke("second",sid),sid)
-  const req=readFileSync(log,"utf8").trim().split("\n").map(JSON.parse)
-  assert.equal(req.filter(m=>m.method==="session/load").length,1)
-  const turns=req.filter(m=>m.method==="session/prompt").map(m=>m.params.prompt)
-  assert.equal(turns.length,2)
-  assert.deepEqual(turns[0],[{type:"text",text:"first"}])
-  assert.equal(turns[1].length,2,JSON.stringify(turns[1]).slice(0,300))
-  assert.equal(turns[1][0].type,"image")
-  assert(turns[1][1].text.startsWith("second") && turns[1][1].text.includes("ATTACHED_FILE_OK"))
-  assert(req.some(m=>m.method==="session/set_config_option" && m.params.value==="low"))
-  console.log("Native OpenCode: model, effort, streaming, two direct turns and session load passed.")
-} finally {rmSync(dir,{recursive:true,force:true})}
+}
+const calls = (method) =>
+  existsSync(log)
+    ? readFileSync(log, "utf8").trim().split("\n").map((line) => JSON.parse(line)).filter((call) => call.method === method)
+    : []
+
+try {
+  mkdirSync(project)
+  writeFileSync(agy, `#!/bin/sh\nexec "${process.execPath}" "${join(root, "test", "fixture.mjs")}" "$@"\n`)
+  chmodSync(agy, 0o755)
+  writeFileSync(join(project, "note.txt"), "NOTE_CONTENT")
+  writeFileSync(join(project, "AGENTS.md"), "PROJECT_RULE")
+  writeFileSync(
+    join(project, "opencode.json"),
+    JSON.stringify({
+      plugins: [pathToFileURL(root).href],
+      permissions: [{ action: "edit", resource: "secret.txt", effect: "deny" }],
+    }),
+  )
+
+  const first = run('opencode read {"path":"note.txt"}')
+  assert.equal(first.tools.length, 1, "OpenCode runs the tool exactly once")
+  assert.equal(first.tools[0].tool, "read")
+  assert(first.text.includes("NOTE_CONTENT"), "the result reaches Antigravity")
+  const system = calls("session/new")[0].params._meta.antigravity.systemPrompt.append
+  assert(system.includes("PROJECT_RULE") && system.includes("mcp_opencode_"))
+  assert(calls("session/set_config_option").some((call) => call.params.value === "low"))
+
+  const second = run("hello again", "--session", first.session, "--file", join(project, "note.txt"))
+  assert(second.text.includes("Echo:"))
+  assert.equal(calls("session/new").length, 1, "the conversation is resumed, not rebuilt")
+  assert.equal(calls("session/resume").length, 1)
+  const prompt = JSON.stringify(calls("session/prompt").at(-1).params.prompt)
+  assert(prompt.includes("NOTE_CONTENT") && !prompt.includes("conversation-checkpoint"))
+
+  run("in a fork", "--session", first.session, "--fork")
+  assert.equal(calls("session/fork").length, 1, "an OpenCode fork copies the conversation")
+
+  const denied = run("native secret.txt")
+  assert(denied.text.includes("deny"), "an OpenCode deny rule covers Antigravity's own tools")
+  assert.equal(denied.tools[0].tool, "patch")
+  assert(run("native allowed.txt").text.includes("allow"))
+  console.log("Native OpenCode: tools, instructions, effort, resume, fork, attachments and permissions passed.")
+} finally {
+  rmSync(home, { recursive: true, force: true })
+}
