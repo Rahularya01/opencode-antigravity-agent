@@ -9,7 +9,7 @@ export const ID = Provider.ID.make("antigravity-agent")
 export const NAME = "Antigravity Agent"
 export const IMAGE_MODEL_ID = "nano-banana"
 const PACKAGE = "@local/antigravity-agent"
-const IMAGE_PACKAGE = "@opencode/ai/providers/openai/images"
+const IMAGE_PACKAGE = "@opencode/ai/providers/openai-compatible/images"
 const REFRESH_MS = 60 * 60_000
 
 export interface ImageEndpoint {

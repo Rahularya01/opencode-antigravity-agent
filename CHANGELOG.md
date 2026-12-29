@@ -1,5 +1,9 @@
 # Changes
 
+## 0.6.2
+
+- Use `@opencode/ai/providers/openai-compatible/images` for `antigravity-agent/nano-banana` so OpenCode never looks up `OPENAI_API_KEY` for the local loopback adapter.
+
 ## 0.6.1
 
 - Pass `apiKey: false` on `antigravity-agent/nano-banana` so OpenCode does not require `OPENAI_API_KEY` for the local loopback image adapter.
