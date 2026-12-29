@@ -401,6 +401,12 @@ test("replacing the process waits for running turns and keeps conversations", as
   expect(t.methods()).toEqual(["session/new", "session/prompt", "session/resume", "session/prompt"])
 })
 
+test("session setup can take longer than the host idle timeout", async () => {
+  const t = setup({ hostIdleMs: 40, env: { FIXTURE_OPEN_DELAY: "150" } })
+  expect(text(await t.run([user("slow setup")]))).toBe("Echo: slow setup")
+  expect(t.processes()).toBe(1)
+})
+
 test("an idle process stops, but not during a turn", async () => {
   const t = setup({ hostIdleMs: 60 })
   const first = await t.run([user("call x")])

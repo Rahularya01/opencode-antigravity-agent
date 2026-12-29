@@ -391,7 +391,7 @@ export function make(deps: Dependencies) {
         entry.active = active
         entry.agent = request.agent
         try {
-          await turn(entry, request, AbortSignal.any([signal, active.signal]))
+          await host.withActivity(() => turn(entry, request, AbortSignal.any([signal, active.signal])))
         } finally {
           entry.active = undefined
           if (!request.sessionID) void discard(entry)

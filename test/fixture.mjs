@@ -159,6 +159,8 @@ function open(sessionId, server) {
 }
 
 async function start(sessionId, params) {
+  if (process.env.FIXTURE_OPEN_DELAY)
+    await new Promise((resolve) => setTimeout(resolve, Number(process.env.FIXTURE_OPEN_DELAY)))
   const s = open(sessionId, params.mcpServers[0])
   if (s.server) await s.mcp("tools/list", {})
   return { sessionId, configOptions: s.configOptions }

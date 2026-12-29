@@ -31,6 +31,7 @@ export function make(options: {
 }) {
   let current: Promise<Backend> | undefined
   let idle: ReturnType<typeof setTimeout> | undefined
+  let operations = 0
   const draining = new Set<Backend>()
   let starts = 0
   let startupMs = 0
@@ -121,10 +122,11 @@ export function make(options: {
     draining.clear()
   }
 
-  async function settle() {
+  async function settle(timer: ReturnType<typeof setTimeout>) {
     const checked = current
     const backend = await checked?.catch(() => undefined)
-    if (current === checked && backend && !busy(backend)) {
+    if (idle === timer && !operations && current === checked && backend && !busy(backend)) {
+      backend.retired = true
       current = undefined
       await backend.rpc.stop()
     }
@@ -136,13 +138,27 @@ export function make(options: {
       draining.delete(backend)
       void backend.rpc.stop()
     }
-    if (!current) return
+    if (!current || operations) return
     clearTimeout(idle)
-    idle = setTimeout(async () => {
-      await settle()
-      if (current) touch()
+    const timer = setTimeout(async () => {
+      await settle(timer)
+      if (idle === timer && current) touch()
     }, options.idleMs ?? HOST_IDLE_MS)
+    idle = timer
     idle.unref?.()
+  }
+
+  // Before session/new or session/resume returns there is no listener to report a busy turn.
+  async function withActivity<T>(run: () => Promise<T>): Promise<T> {
+    operations++
+    clearTimeout(idle)
+    idle = undefined
+    try {
+      return await run()
+    } finally {
+      operations--
+      touch()
+    }
   }
 
   async function get(): Promise<Backend> {
@@ -153,20 +169,23 @@ export function make(options: {
 
   return {
     get,
+    withActivity,
     touch,
     stop,
     stats: () => ({ starts, startupMs, version, running: !!current, draining: draining.size }),
     // Signs in ahead of the first message. Resuming a conversation that does not exist does that and saves nothing.
     async warm() {
       if (current) return
-      const { rpc } = await get()
-      await rpc
-        .request(
-          "session/resume",
-          { sessionId: "00000000-0000-4000-8000-000000000000", cwd: options.directory, mcpServers: [] },
-          START_MS,
-        )
-        .catch(() => {})
+      await withActivity(async () => {
+        const { rpc } = await get()
+        await rpc
+          .request(
+            "session/resume",
+            { sessionId: "00000000-0000-4000-8000-000000000000", cwd: options.directory, mcpServers: [] },
+            START_MS,
+          )
+          .catch(() => {})
+      })
     },
     // The account changed or a conversation is stuck. Other sessions finish their turns first.
     async recycle(expected?: Backend) {
