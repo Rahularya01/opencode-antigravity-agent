@@ -1,5 +1,9 @@
 # Changes
 
+## 0.6.4
+
+- Register Nano Banana under a dedicated `antigravity-image` provider (`antigravity-image/nano-banana`) with no `external` integration connection, preventing OpenCode from overwriting its loopback `apiKey` setting when Antigravity Agent is connected via `/connect`.
+
 ## 0.6.3
 
 - Pass a placeholder string `apiKey` on `antigravity-agent/nano-banana` so OpenCode's `openai-compatible/images` loader never fails with `Missing auth credential: apiKey`.

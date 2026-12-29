@@ -116,7 +116,7 @@ async function reload() {
     await ask("after cleanup")
     const imageModels = await client.model.list({ location: { directory: project }, types: ["image"] })
     assert(
-      imageModels.data.some((m) => m.providerID === "antigravity-agent" && m.id === "nano-banana"),
+      imageModels.data.some((m) => m.providerID === "antigravity-image" && m.id === "nano-banana"),
       "Nano Banana is registered as an OpenCode image model",
     )
     // Adding or removing a plugin restarts every plugin after it.
@@ -186,18 +186,18 @@ async function imageGeneration() {
     await client.location.get({ location: { directory: globalDir } })
     for (let i = 0; i < 40; i++) {
       const list = await client.model.list({ location: { directory: globalDir }, types: ["image"] })
-      if (list.data.some((m) => m.providerID === "antigravity-agent" && m.id === "nano-banana")) break
+      if (list.data.some((m) => m.providerID === "antigravity-image" && m.id === "nano-banana")) break
       await new Promise((resolve) => setTimeout(resolve, 100))
     }
     const generated = await client.experimental.generate.image({
-      model: { providerID: "antigravity-agent", id: "nano-banana" },
+      model: { providerID: "antigravity-image", id: "nano-banana" },
       prompt: "image-ok",
       aspect: "1:1",
     })
     assert.equal(generated.images.length, 1, "Nano Banana generates one image through OpenCode")
     assert.equal(generated.images[0].mime, "image/png")
     const edited = await client.experimental.generate.image({
-      model: { providerID: "antigravity-agent", id: "nano-banana" },
+      model: { providerID: "antigravity-image", id: "nano-banana" },
       prompt: "image-edit",
       images: [{ data: generated.images[0].data, mime: generated.images[0].mime }],
     })

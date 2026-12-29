@@ -66,7 +66,8 @@ export async function register(
       .models.map(
         (m) => `${m.name} (${m.id}) · ${m.efforts.join(", ") || "default"} · context ${m.contextWindow ?? "unknown"}`,
       )
-    if (items.length > 0 && options.imageGeneration) items.push("Nano Banana (nano-banana) · image generation")
+    if (items.length > 0 && options.imageGeneration)
+      items.push("Nano Banana (antigravity-image/nano-banana) · image generation")
     return items.join("\n")
   }
   await ctx.command.transform((editor) => {

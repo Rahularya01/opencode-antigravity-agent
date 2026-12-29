@@ -7,6 +7,8 @@ import type { Config } from "./config"
 
 export const ID = Provider.ID.make("antigravity-agent")
 export const NAME = "Antigravity Agent"
+export const IMAGE_PROVIDER_ID = Provider.ID.make("antigravity-image")
+export const IMAGE_PROVIDER_NAME = "Antigravity Image"
 export const IMAGE_MODEL_ID = "nano-banana"
 const PACKAGE = "@local/antigravity-agent"
 const IMAGE_PACKAGE = "@opencode/ai/providers/openai-compatible/images"
@@ -92,40 +94,48 @@ export async function register(
         activation: models.length > 0 ? "enabled" : "auto",
         package: `aisdk:${PACKAGE}`,
       },
-      models: [
-        ...available().map((model) => ({
-          ...Model.Info.default(ID, Model.ID.make(model.id)),
-          name: model.name,
-          capabilities: {
-            tools: true,
-            input: options.inputs[model.id] ??
-              options.inputs[options.aliases[model.id]] ?? ["text", "image", "pdf", "audio", "video"],
-            output: ["text"],
-          },
-          // Antigravity does not report output limits. 0 means unknown in OpenCode.
-          limit: { context: model.contextWindow ?? 1_000_000, output: 0 },
-          // The subscription covers usage.
-          cost: [],
-          variants: model.efforts.map((effort) => ({ id: Model.VariantID.make(effort), settings: { effort } })),
-        })),
-        ...(models.length > 0 && image
-          ? [
-              {
-                ...Model.Info.default(ID, Model.ID.make(IMAGE_MODEL_ID)),
-                type: "image" as const,
-                name: "Nano Banana",
-                package: IMAGE_PACKAGE,
-                settings: { baseURL: image.baseURL, apiKey: "local" },
-                headers: { ...image.headers },
-                capabilities: { tools: false, input: ["text", "image"], output: ["image"] },
-                limit: { context: 0, output: 0 },
-                cost: [],
-                variants: [],
-              },
-            ]
-          : []),
-      ],
+      models: available().map((model) => ({
+        ...Model.Info.default(ID, Model.ID.make(model.id)),
+        name: model.name,
+        capabilities: {
+          tools: true,
+          input: options.inputs[model.id] ??
+            options.inputs[options.aliases[model.id]] ?? ["text", "image", "pdf", "audio", "video"],
+          output: ["text"],
+        },
+        // Antigravity does not report output limits. 0 means unknown in OpenCode.
+        limit: { context: model.contextWindow ?? 1_000_000, output: 0 },
+        // The subscription covers usage.
+        cost: [],
+        variants: model.efforts.map((effort) => ({ id: Model.VariantID.make(effort), settings: { effort } })),
+      })),
     })
+    // Register Nano Banana on a provider without an `external` integration connection so OpenCode does not
+    // overwrite its loopback `apiKey` setting with an empty credential.
+    if (models.length > 0 && image) {
+      editor.add({
+        info: {
+          ...Provider.Info.empty(IMAGE_PROVIDER_ID),
+          name: IMAGE_PROVIDER_NAME,
+          activation: "enabled",
+          package: IMAGE_PACKAGE,
+          settings: { baseURL: image.baseURL, apiKey: "local" },
+          headers: { ...image.headers },
+        },
+        models: [
+          {
+            ...Model.Info.default(IMAGE_PROVIDER_ID, Model.ID.make(IMAGE_MODEL_ID)),
+            type: "image" as const,
+            name: "Nano Banana",
+            package: IMAGE_PACKAGE,
+            capabilities: { tools: false, input: ["text", "image"], output: ["image"] },
+            limit: { context: 0, output: 0 },
+            cost: [],
+            variants: [],
+          },
+        ],
+      })
+    }
   })
 
   async function update(next: CatalogModel[]) {
