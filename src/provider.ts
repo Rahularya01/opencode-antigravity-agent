@@ -115,7 +115,7 @@ export async function register(
                 type: "image" as const,
                 name: "Nano Banana",
                 package: IMAGE_PACKAGE,
-                settings: { baseURL: image.baseURL },
+                settings: { baseURL: image.baseURL, apiKey: false },
                 headers: { ...image.headers },
                 capabilities: { tools: false, input: ["text", "image"], output: ["image"] },
                 limit: { context: 0, output: 0 },

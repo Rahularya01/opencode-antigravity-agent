@@ -1,5 +1,9 @@
 # Changes
 
+## 0.6.1
+
+- Pass `apiKey: false` on `antigravity-agent/nano-banana` so OpenCode does not require `OPENAI_API_KEY` for the local loopback image adapter.
+
 ## 0.6.0
 
 - Add image generation and editing via `antigravity-agent/nano-banana`, backed by Antigravity's built-in `image-generator` subagent over the shared `agy acp` process.

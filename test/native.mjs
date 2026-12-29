@@ -24,6 +24,7 @@ const log = join(home, "log.jsonl")
 const config = join(project, "opencode.json")
 const agy = join(home, "agy")
 const env = { ...process.env, OPENCODE_AGY_PATH: agy, FIXTURE_LOG: log }
+delete env.OPENAI_API_KEY
 for (const name of ["DATA", "CONFIG", "STATE", "CACHE"]) env[`XDG_${name}_HOME`] = join(home, name.toLowerCase())
 
 function run(prompt, ...args) {
