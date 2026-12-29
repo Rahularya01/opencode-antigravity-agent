@@ -5,12 +5,13 @@ import type { Checkpoint, Record } from "./record"
 
 export function build(input: {
   readonly prompt: LanguageModelV3Prompt
+  readonly groups?: ReturnType<typeof groups>
   readonly previous?: Record
   readonly reply: Array<LanguageModelV3TextPart | LanguageModelV3ToolCallPart>
   // Only set when the turn finished, because Antigravity forks after whole turns.
   readonly messageID?: string
 }): Checkpoint[] {
-  const history = groups(input.prompt).map((group, index): Checkpoint => {
+  const history = (input.groups ?? groups(input.prompt)).map((group, index): Checkpoint => {
     const previous = input.previous?.history?.[index]
     return { hash: group.hash, messageID: previous?.hash === group.hash ? previous.messageID : undefined }
   })

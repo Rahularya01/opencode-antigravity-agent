@@ -11,7 +11,10 @@ export interface Result {
 
 export const failed = (text: string): Result => ({ isError: true, content: [{ type: "text", text }] })
 
-export function convert(output: LanguageModelV3ToolResultOutput, files: readonly LanguageModelV3FilePart[] = []): Result {
+export function convert(
+  output: LanguageModelV3ToolResultOutput,
+  files: readonly LanguageModelV3FilePart[] = [],
+): Result {
   const content: ContentBlock[] = []
   const text = (value: string) => content.push({ type: "text", text: value })
   switch (output.type) {
@@ -54,9 +57,9 @@ export function collect(prompt: LanguageModelV3Prompt, start: number) {
     const files = messages.flatMap((message) =>
       message.role === "user" ? message.content.filter((part) => part.type === "file") : [],
     )
-    tools.forEach((tool, i) =>
-      results.set(tool.toolCallId, convert(tool.output, i === tools.length - 1 ? files : [])),
-    )
+    tools.forEach((tool, i) => {
+      results.set(tool.toolCallId, convert(tool.output, i === tools.length - 1 ? files : []))
+    })
     end = start + group.end
   }
   return { results, end }

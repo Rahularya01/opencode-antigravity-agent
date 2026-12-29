@@ -14,7 +14,9 @@ export const RELOAD_MS = 15_000
 // before it in the config change. A cached model therefore finds the loaded plugin here instead of holding on to the one
 // that created it. The map is global because a reload can also load this file again.
 const KEY = Symbol.for("opencode-antigravity-agent.current")
-const slots = ((globalThis as { [KEY]?: Map<string, Slot> })[KEY] ??= new Map())
+const registry = globalThis as { [KEY]?: Map<string, Slot> }
+registry[KEY] ??= new Map()
+const slots = registry[KEY]
 
 function slotFor(project: string) {
   const slot = slots.get(project) ?? { loaded: Promise.withResolvers<void>(), closing: Promise.resolve() }
@@ -33,12 +35,13 @@ export function load(project: string, run: Run) {
       slot.loaded = Promise.withResolvers()
     }
     const closing = close()
-    slot.closing = Promise.allSettled([slot.closing, closing])
+    slot.closing = Promise.allSettled([slot.closing, closing]).then(() => undefined)
     return closing
   }
 }
 
 export async function run(project: string, request: Parameters<Run>[0], signal: AbortSignal, timeout = RELOAD_MS) {
+  signal.throwIfAborted()
   const slot = slotFor(project)
   if (!slot.run) {
     let timer: ReturnType<typeof setTimeout> | undefined

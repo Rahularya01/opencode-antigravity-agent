@@ -3,7 +3,16 @@
 import assert from "node:assert/strict"
 import { OpenCode } from "@opencode/client/promise"
 import { spawn, spawnSync } from "node:child_process"
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
@@ -24,18 +33,28 @@ function run(prompt, ...args) {
     { cwd: project, env, encoding: "utf8", timeout: 90_000 },
   )
   if (result.error) throw result.error
-  const events = result.stdout.split("\n").filter((line) => line.startsWith("{")).map((line) => JSON.parse(line))
+  const events = result.stdout
+    .split("\n")
+    .filter((line) => line.startsWith("{"))
+    .map((line) => JSON.parse(line))
   const failure = events.find((event) => event.type === "error")
   assert(!failure && events.length > 0, JSON.stringify(failure) ?? result.stderr.slice(-2000))
   return {
     session: events[0].sessionID,
-    text: events.filter((event) => event.type === "text").map((event) => event.part.text).join(""),
+    text: events
+      .filter((event) => event.type === "text")
+      .map((event) => event.part.text)
+      .join(""),
     tools: events.filter((event) => event.type === "tool_use").map((event) => event.part),
   }
 }
 // A change of the configured plugins makes a running OpenCode unload this one and load it again.
 async function reload() {
-  const server = spawn(process.argv[2] || "opencode", ["serve", "--port", "0"], { cwd: project, env, stdio: ["ignore", "pipe", "ignore"] })
+  const server = spawn(process.argv[2] || "opencode", ["serve", "--port", "0"], {
+    cwd: project,
+    env,
+    stdio: ["ignore", "pipe", "ignore"],
+  })
   try {
     let output = ""
     const [url, password] = await new Promise((resolve, reject) => {
@@ -52,28 +71,64 @@ async function reload() {
       baseUrl: url,
       headers: { Authorization: "Basic " + Buffer.from(`opencode:${password}`).toString("base64") },
     })
-    const model = { providerID: "antigravity-agent", id: "example", variant: "low" }
+    const model = { providerID: "antigravity-agent", id: "quick" }
     const { id: sessionID } = await client.session.create({ location: { directory: project }, model })
     const ask = async (text) => {
       await client.session.prompt({ sessionID, text })
       await client.experimental.session.wait({ sessionID })
-      const reply = (await client.session.context({ sessionID })).filter((message) => message.type === "assistant").at(-1)
+      const reply = (await client.session.context({ sessionID }))
+        .filter((message) => message.type === "assistant")
+        .at(-1)
       assert(!reply.error, JSON.stringify(reply.error))
-      return reply.content.filter((part) => part.type === "text").map((part) => part.text).join("")
+      return reply.content
+        .filter((part) => part.type === "text")
+        .map((part) => part.text)
+        .join("")
     }
     assert((await ask("before")).includes("Echo:"))
+    const promptCount = calls("session/prompt").length
+    for (const [name, expected] of Object.entries({
+      status: "Context 1000 / 200000",
+      usage: "94%",
+      models: "quick",
+      doctor: "local MCP ping passed",
+      conversations: "Current",
+      clean: "Permanently delete",
+      debug: "enabled",
+      refresh: "Example",
+      restart: "new process",
+    })) {
+      await client.session.command({ sessionID, name: `antigravity-${name}`, text: "" })
+      const forms = await client.session.form.list({ sessionID })
+      const form = forms.at(-1)
+      assert(form?.fields[0].description.includes(expected), `${name}: ${JSON.stringify(forms)}`)
+      await client.session.form.cancel({ sessionID, formID: form.id })
+    }
+    assert.equal(calls("session/prompt").length, promptCount, "commands do not call a model")
+    assert.equal(calls("clean").length, 0, "cancel keeps the saved conversation")
+    await client.session.command({ sessionID, name: "antigravity-clean", text: "" })
+    const confirmation = (await client.session.form.list({ sessionID })).at(-1)
+    await client.session.form.reply({ sessionID, formID: confirmation.id, answer: { action: "delete" } })
+    for (let i = 0; i < 100 && !calls("clean").length; i++) await new Promise((resolve) => setTimeout(resolve, 25))
+    assert.equal(calls("clean").length, 1, "confirmation deletes only the scripted CLI copy")
+    assert.equal(calls("clean")[0].params.length, 3)
+    await ask("after cleanup")
     // Adding or removing a plugin restarts every plugin after it.
     const settings = JSON.parse(readFileSync(config, "utf8"))
     const other = join(home, "other")
     mkdirSync(other)
-    writeFileSync(join(other, "package.json"), '{ "name": "other", "type": "module", "main": "index.js", "exports": "./index.js" }')
+    writeFileSync(
+      join(other, "package.json"),
+      '{ "name": "other", "type": "module", "main": "index.js", "exports": "./index.js" }',
+    )
     writeFileSync(join(other, "index.js"), 'export default { id: "other", setup() {} }\n')
     writeFileSync(config, JSON.stringify({ ...settings, plugins: [other, ...settings.plugins] }))
     await new Promise((resolve) => setTimeout(resolve, 2000))
     const started = calls("start").length
     assert((await ask("after")).includes("Echo:"), "a chat goes on after a reload")
     // The tool itself changes the config, so the reload happens while the turn waits for its result.
-    const script = "const f='opencode.json',fs=require('fs'),c=JSON.parse(fs.readFileSync(f));c.plugins.shift();fs.writeFileSync(f,JSON.stringify(c))"
+    const script =
+      "const f='opencode.json',fs=require('fs'),c=JSON.parse(fs.readFileSync(f));c.plugins.shift();fs.writeFileSync(f,JSON.stringify(c))"
     const command = `node -e "${script}" && sleep 3 && echo EDITED`
     await ask(`opencode shell ${JSON.stringify({ command })}`)
     const prompt = JSON.stringify(calls("session/prompt").at(-1).params.prompt)
@@ -87,7 +142,11 @@ async function reload() {
 }
 const calls = (method) =>
   existsSync(log)
-    ? readFileSync(log, "utf8").trim().split("\n").map((line) => JSON.parse(line)).filter((call) => call.method === method)
+    ? readFileSync(log, "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line))
+        .filter((call) => call.method === method)
     : []
 
 try {
@@ -99,7 +158,12 @@ try {
   writeFileSync(
     config,
     JSON.stringify({
-      plugins: [pathToFileURL(root).href],
+      plugins: [
+        {
+          package: pathToFileURL(process.env.TEST_INSTALLED_PLUGIN || root).href,
+          options: { aliases: { quick: "example" }, efforts: { build: "low" } },
+        },
+      ],
       permissions: [{ action: "edit", resource: "secret.txt", effect: "deny" }],
     }),
   )
@@ -118,7 +182,10 @@ try {
   // The all-zero ID only signs Antigravity in ahead of the first message.
   const resumes = calls("session/resume").map((call) => call.params.sessionId)
   assert.equal(resumes.filter((id) => !id.startsWith("00000000-")).length, 1)
-  assert(resumes.some((id) => id.startsWith("00000000-")), "a project that used Antigravity warms it at start")
+  assert(
+    resumes.some((id) => id.startsWith("00000000-")),
+    "a project that used Antigravity warms it at start",
+  )
   const prompt = JSON.stringify(calls("session/prompt").at(-1).params.prompt)
   assert(prompt.includes("NOTE_CONTENT") && !prompt.includes("conversation-checkpoint"))
 
@@ -132,7 +199,9 @@ try {
 
   const processes = await reload()
   assert(processes.ended > processes.started, "the reload during a tool started a new process")
-  console.log("Native OpenCode: tools, instructions, effort, resume, fork, attachments, permissions and reloads passed.")
+  console.log(
+    "Native OpenCode: tools, instructions, effort, resume, fork, attachments, permissions and reloads passed.",
+  )
 } finally {
   rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
 }

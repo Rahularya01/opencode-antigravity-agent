@@ -13,18 +13,20 @@ export interface Record {
   readonly history?: readonly Checkpoint[]
   // After a cancel, Antigravity owns the partial reply; history ends at the input it received.
   readonly interrupted?: boolean
+  readonly account?: string
 }
 
 export type Storage = Pick<Plugin.Context["storage"], "get" | "set" | "remove">
 
 const key = (sessionID: string) => `sessions/${sessionID}`
 
-function decode(value: unknown): Record | undefined {
+export function decode(value: unknown): Record | undefined {
   if (!value || typeof value !== "object" || Array.isArray(value)) return
-  const { agySessionID, directory, history, interrupted } = value as { [name: string]: unknown }
+  const { agySessionID, directory, history, interrupted, account } = value as { [name: string]: unknown }
   if (typeof agySessionID !== "string" || typeof directory !== "string" || !Array.isArray(history)) return
   if (!history.every((item) => item && typeof item === "object" && typeof item.hash === "string")) return
-  return { agySessionID, directory, history: history as Checkpoint[], interrupted: interrupted === true }
+  if (account !== undefined && typeof account !== "string") return
+  return { agySessionID, directory, history: history as Checkpoint[], interrupted: interrupted === true, account }
 }
 
 export function make(storage: Storage, directory: string) {

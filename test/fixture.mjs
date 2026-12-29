@@ -4,7 +4,8 @@ import { appendFileSync } from "node:fs"
 import { createInterface } from "node:readline"
 
 const [command, ...rest] = process.argv.slice(2)
-const record = (entry) => process.env.FIXTURE_LOG && appendFileSync(process.env.FIXTURE_LOG, JSON.stringify(entry) + "\n")
+const record = (entry) =>
+  process.env.FIXTURE_LOG && appendFileSync(process.env.FIXTURE_LOG, JSON.stringify(entry) + "\n")
 if (command === "login") process.exit(process.env.FIXTURE_SIGNED_OUT ? 1 : 0)
 if (command === "models") {
   console.log("Fetching available models...\nexample-low\tExample (Low)\nexample-high\tExample (High)")
@@ -35,7 +36,8 @@ const sessions = new Map()
 function open(sessionId, server) {
   const s = { sessionId, server, configOptions: options(), turn: undefined }
   const update = (update) => send({ method: "session/update", params: { sessionId, update } })
-  const say = (text) => update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text }, messageId: `step-${++serial}` })
+  const say = (text) =>
+    update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text }, messageId: `step-${++serial}` })
   const ask = (toolCall) =>
     new Promise((resolve) => {
       const id = `ask-${++serial}`
@@ -43,7 +45,14 @@ function open(sessionId, server) {
       send({
         id,
         method: "session/request_permission",
-        params: { sessionId, toolCall, options: [{ kind: "allow_once", optionId: "allow" }, { kind: "reject_once", optionId: "deny" }] },
+        params: {
+          sessionId,
+          toolCall,
+          options: [
+            { kind: "allow_once", optionId: "allow" },
+            { kind: "reject_once", optionId: "deny" },
+          ],
+        },
       })
     })
 
@@ -62,7 +71,13 @@ function open(sessionId, server) {
   // Reports the call over ACP, makes it over MCP, then repeats the update, as Antigravity does.
   async function call(name, input, signal) {
     const id = `call-${process.pid}-${++serial}`
-    const tool = { toolCallId: id, name: `mcp_${server.name}_${name}`, kind: "other", title: name, rawInput: { ...input, toolSummary: "Fixture" } }
+    const tool = {
+      toolCallId: id,
+      name: `mcp_${server.name}_${name}`,
+      kind: "other",
+      title: name,
+      rawInput: { ...input, toolSummary: "Fixture" },
+    }
     update({ sessionUpdate: "tool_call", status: "in_progress", ...tool })
     if ((await ask(tool)).optionId !== "allow") throw new Error("OpenCode tool was not allowed")
     const result = await mcp("tools/call", { name, arguments: input }, signal)
@@ -85,10 +100,20 @@ function open(sessionId, server) {
       return say(`Results: ${first} ${await call("lookup", { q: "2" }, signal)}`)
     }
     if (verb === "native") {
-      const tool = { toolCallId: `native-${++serial}`, name: "write_file", kind: "edit", title: "File a.txt", rawInput: { Path: words[0] ?? "a.txt", Content: "x" } }
+      const tool = {
+        toolCallId: `native-${++serial}`,
+        name: "write_file",
+        kind: "edit",
+        title: "File a.txt",
+        rawInput: { Path: words[0] ?? "a.txt", Content: "x" },
+      }
       update({ sessionUpdate: "tool_call", status: "pending", ...tool })
       const outcome = await ask(tool)
-      update({ sessionUpdate: "tool_call_update", status: outcome.optionId === "allow" ? "completed" : "failed", ...tool })
+      update({
+        sessionUpdate: "tool_call_update",
+        status: outcome.optionId === "allow" ? "completed" : "failed",
+        ...tool,
+      })
       return say(outcome.optionId ?? outcome.outcome)
     }
     say(`Echo: ${text.split("\n")[0]}`)
@@ -109,7 +134,11 @@ function open(sessionId, server) {
           sessionUpdate: "usage_update",
           used: 1000,
           size: 200_000,
-          _meta: { antigravity: { turnUsage: { inputTokens: 100, cachedReadTokens: 850, outputTokens: 50, thoughtTokens: 20 } } },
+          _meta: {
+            antigravity: {
+              turnUsage: { inputTokens: 100, cachedReadTokens: 850, outputTokens: 50, thoughtTokens: 20 },
+            },
+          },
         })
         return { stopReason: "end_turn" }
       },

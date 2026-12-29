@@ -8,15 +8,43 @@ Built for OpenCode 2.6.7 and tested with `agy` 1.6.4 on macOS.
 ## Set up
 
 1. Install the [Antigravity CLI](https://antigravity.google/docs/cli/using/) and run `agy login`.
-2. Add this folder to `plugins` in `opencode.json`:
+2. Install the tagged release directly from GitHub:
 
-   ```json
-   { "plugins": ["file:///path/to/opencode-antigravity-agent"] }
+   ```sh
+   opencode plugin add 'github:Rahularya01/opencode-antigravity-agent#v0.5.0'
    ```
 
-3. Restart OpenCode and pick a model under **Antigravity Agent**. Low, medium and high effort are model variants.
+3. Pick a model under **Antigravity Agent** and run `/antigravity-doctor`. Use `/reload` if needed.
+   Effort levels are model variants.
 
-`/antigravity-usage` shows how much of your limits is left. The model list refreshes every hour and when you reconnect.
+For local development, use a folder entry in `opencode.json` instead of the GitHub install:
+
+```json
+{ "plugins": ["file:///path/to/opencode-antigravity-agent"] }
+```
+
+The model list refreshes every hour and when you reconnect. After changing accounts outside OpenCode, run
+`/antigravity-restart` before sending another message.
+
+### Commands
+
+Commands open local forms without calling a model. The terminal command palette also offers status, usage, doctor and models.
+
+| Command | Result |
+| --- | --- |
+| `/antigravity-status` | Last catalog check, process counts, session recovery, context, first token and tool wait times |
+| `/antigravity-doctor` | Check the executable, sign-in, catalog, storage, ACP and the authenticated loopback MCP endpoint |
+| `/antigravity-usage` | Read quota and reset times, highlighting low percentages |
+| `/antigravity-models` | Show model IDs, aliases, efforts and observed context limits |
+| `/antigravity-refresh` | Recheck sign-in and models |
+| `/antigravity-restart` | Start a fresh CLI process while existing turns drain |
+| `/antigravity-debug` | Toggle local timing logs for this project until plugin reload |
+| `/antigravity-conversations` | Show saved session links for this folder and account |
+| `/antigravity-clean` | Confirm permanent removal of this idle session's linked Antigravity copy. OpenCode keeps its chat. |
+
+Timing logs contain model settings, counts and durations. They exclude prompts, account identifiers, tool arguments and results.
+First token includes reasoning. Tool wait includes the time OpenCode spends waiting for a person. Usage warnings appear
+when you check usage; the plugin doesn't poll your subscription in the background.
 
 `agy` is looked up in `PATH`, `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin` and `%LOCALAPPDATA%\agy\bin`. To use
 another one, set `OPENCODE_AGY_PATH` or the `executable` option.
@@ -28,7 +56,16 @@ another one, set `OPENCODE_AGY_PATH` or the `executable` option.
   "plugins": [
     {
       "package": "file:///path/to/opencode-antigravity-agent",
-      "options": { "executable": "/path/to/agy", "modes": { "build": "accept-edits" } }
+      "options": {
+        "warmup": "adaptive",
+        "processIdleMinutes": 60,
+        "sessionIdleMinutes": 30,
+        "promptInactivityMinutes": 5,
+        "quotaWarningPercent": 10,
+        "modes": { "plan": "plan" },
+        "efforts": { "build": "low" },
+        "debug": false
+      }
     }
   ]
 }
@@ -37,6 +74,18 @@ another one, set `OPENCODE_AGY_PATH` or the `executable` option.
 `modes` picks an Antigravity mode per OpenCode agent: `default`, `accept-edits`, `auto` or `plan`. The `plan` agent uses
 `plan` and the rest use `default`. In `accept-edits` and `auto`, Antigravity stops asking about some of its own tools, so
 OpenCode's permission rules do not see those calls.
+
+- **Warmup**: `adaptive` starts the CLI for recently used projects and on model selection. `always` warms every project
+  at setup. `off` defers startup until a request or an explicit check. Idle limits accept 0.1–1440 minutes.
+- **Inactivity**: `promptInactivityMinutes` cancels a silent prompt without replaying it. Set `0` to disable. OpenCode
+  tool waits and pending permission decisions pause this timer. A long native CLI tool that reports no updates can time out.
+- **Effort**: `efforts` sets defaults by agent. A selected variant wins. Use a level listed for the chosen model.
+- **Aliases**: `"aliases": { "quick": "example" }` adds a picker entry for the model ID `example` when present.
+  Replace `example` with an ID from `/antigravity-models`. Real IDs take precedence.
+- **Input types**: `agy models` only reports names and effort levels. To limit what OpenCode offers for a model,
+  use `"inputs": { "example": ["text", "image"] }`. Text is always enabled. Other supported values are `audio`, `video`
+  and `pdf`. Without an override the plugin offers all five transport formats; actual support depends on the model.
+- **Quota**: set `quotaWarningPercent` to `0` to disable low-quota highlighting. Unknown options are rejected.
 
 ## How it works
 
@@ -49,6 +98,10 @@ The sessions of a project share one `agy acp` process, and each has its own Anti
   prompt.
 - **History.** Only new messages are sent. An undo or fork copies the Antigravity conversation at the last shared turn.
   When there is none, OpenCode's history starts a new conversation.
+- **Accounts.** When `agy login --status` includes an email address, a local hash distinguishes catalog caches and
+  saved links. The first request after upgrading may rebuild older untagged history. Switching accounts can resend the
+  current OpenCode chat to the new account. Start a separate chat if the history must stay private. When the CLI omits
+  identity, account-specific cache isolation is unavailable.
 - **Compaction** runs in a copy of the conversation, which is then deleted.
 - **Speed.** Starting the process and signing in takes about four seconds. A project that used Antigravity in the last
   week does this when it opens, and any project does it when you pick an Antigravity model. After that, opening or
@@ -66,7 +119,8 @@ The sessions of a project share one `agy acp` process, and each has its own Anti
   so this plugin leaves Antigravity's prompt, loop and tools in place and asks it to prefer OpenCode's. When it does use
   its own, the request is checked against your OpenCode `edit`, `shell`, `read`, `external_directory` and similar rules,
   and the call shows as a card.
-- **OpenCode tools run one at a time.** Antigravity makes MCP calls in sequence even when the model asks for several.
+- **Tool ordering.** Antigravity usually issues MCP requests sequentially. The plugin batches requests already received,
+  matching exact tool names and arguments before dispatch.
 - **Long tools split the turn.** Antigravity drops an MCP call after 180 seconds. After 165 the plugin pauses the turn and
   sends the result in a new prompt, so slow commands and unanswered questions still work.
 - **No web search provider.** Antigravity cannot search without a model call.
@@ -83,11 +137,23 @@ The sessions of a project share one `agy acp` process, and each has its own Anti
 
 ```sh
 npm ci --ignore-scripts
+npm audit
 npm run check
+npm run lint
+npm run bench         # local synthetic history benchmark, no model calls
 npm test              # needs Bun
 npm run test:native   # the installed opencode with a scripted agy, in isolated folders
+npm run test:package  # pack, install in a temporary folder and run the native checks (macOS/Linux)
 npm run test:live     # two small turns that use your quota
 ```
 
-Parts of the code are adapted from OpenCode's Claude Agent (MIT, see [NOTICE](NOTICE)). [PLAN.md](PLAN.md) records what was
-built and checked.
+The runtime uses `@opencode/schema` directly. Keep its version aligned with the development-only `@opencode/plugin` SDK.
+The npm overrides for `glob`, `minimatch` and `tar` address advisories in the SDK's tooling. Recheck them when upgrading
+the SDK. `npm run test:package` audits a fresh consumer install, where npm does not apply these overrides.
+
+[PLAN.md](PLAN.md) records what was built and checked.
+
+## License
+
+Licensed under the [MIT License](LICENSE). Portions adapted from OpenCode's Claude Agent retain their original
+MIT copyright and license in [NOTICE](NOTICE).

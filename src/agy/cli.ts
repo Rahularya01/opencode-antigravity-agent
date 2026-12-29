@@ -1,7 +1,7 @@
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from "node:child_process"
-import { accessSync, constants } from "node:fs"
+import { accessSync, constants, statSync } from "node:fs"
 import { homedir } from "node:os"
-import { delimiter, join } from "node:path"
+import { delimiter, join, resolve } from "node:path"
 import { promisify } from "node:util"
 
 export interface CatalogModel {
@@ -26,7 +26,6 @@ export interface Interface {
 }
 
 function find(configured?: string) {
-  if (configured) return configured
   const name = process.platform === "win32" ? "agy.exe" : "agy"
   // A background service often starts without the shell's PATH, so the usual install folders are checked too.
   const folders = [
@@ -36,16 +35,15 @@ function find(configured?: string) {
     "/usr/local/bin",
     ...(process.env.LOCALAPPDATA ? [join(process.env.LOCALAPPDATA, "agy", "bin")] : []),
   ]
-  return folders
-    .map((folder) => join(folder, name))
-    .find((file) => {
-      try {
-        accessSync(file, constants.X_OK)
-        return true
-      } catch {
-        return false
-      }
-    })
+  const candidates = configured ? [resolve(configured)] : folders.map((folder) => resolve(folder, name))
+  return candidates.find((file) => {
+    try {
+      accessSync(file, constants.X_OK)
+      return statSync(file).isFile()
+    } catch {
+      return false
+    }
+  })
 }
 
 export const real = (configured?: string): Interface => ({

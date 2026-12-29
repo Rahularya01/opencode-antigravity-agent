@@ -1,5 +1,6 @@
 import type { Interface as Cli } from "./cli"
 import { connect, type Connection } from "./connection"
+import { record } from "../tools/names"
 import type { Initialized, PermissionRequest, Update } from "./protocol"
 
 export const START_MS = 60_000
@@ -15,6 +16,7 @@ export interface Listener {
 export interface Backend {
   readonly rpc: Connection
   readonly listeners: Map<string, Listener>
+  retired: boolean
 }
 
 export type Host = ReturnType<typeof make>
@@ -29,21 +31,42 @@ export function make(options: {
 }) {
   let current: Promise<Backend> | undefined
   let idle: ReturnType<typeof setTimeout> | undefined
-  let stale = false
+  const draining = new Set<Backend>()
+  let starts = 0
+  let startupMs = 0
+  let version: string | undefined
 
   const busy = (backend: Backend) => [...backend.listeners.values()].some((listener) => listener.busy())
 
   async function start(closed: () => void): Promise<Backend> {
+    const since = performance.now()
     const executable = options.cli.which()
     if (!executable) throw new Error("Install the Antigravity CLI and run `agy login` first")
     const listeners = new Map<string, Listener>()
     const rpc = connect(options.cli.spawn(executable, ["acp"], options.directory), {
       notify(method, params) {
-        if (method === "session/update" && params?.update) listeners.get(params.sessionId)?.update(params.update)
+        const { sessionId, update } = record(params)
+        if (method !== "session/update" || typeof sessionId !== "string") return
+        const event = record(update)
+        if (typeof event.sessionUpdate !== "string") return
+        if (event.sessionUpdate.startsWith("tool_call") && typeof event.toolCallId !== "string") return
+        if (event.sessionUpdate === "plan" && !Array.isArray(event.entries)) return
+        listeners.get(sessionId)?.update(event as unknown as Update)
       },
       async request(method, params) {
         if (method !== "session/request_permission") throw new Error(`Unsupported request: ${method}`)
-        return listeners.get(params.sessionId)?.permission(params) ?? { outcome: { outcome: "cancelled" } }
+        const request = record(params)
+        if (
+          typeof request.sessionId !== "string" ||
+          !Array.isArray(request.options) ||
+          typeof record(request.toolCall).toolCallId !== "string"
+        )
+          return { outcome: { outcome: "cancelled" } }
+        return (
+          listeners.get(request.sessionId)?.permission(request as unknown as PermissionRequest) ?? {
+            outcome: { outcome: "cancelled" },
+          }
+        )
       },
       closed(error) {
         closed()
@@ -61,15 +84,18 @@ export function make(options: {
         },
         START_MS,
       )
-      const can = init.agentCapabilities
+      const can = init?.agentCapabilities
       if (
-        init.protocolVersion !== 1 ||
+        init?.protocolVersion !== 1 ||
         !can?.mcpCapabilities?.http ||
         !can.sessionCapabilities?.resume ||
         !can.sessionCapabilities.fork
       )
         throw new Error("This Antigravity CLI is too old for OpenCode. Run `agy update`.")
-      return { rpc, listeners }
+      starts++
+      startupMs = Math.round(performance.now() - since)
+      version = init.agentInfo?.version
+      return { rpc, listeners, retired: false }
     } catch (error) {
       await rpc.stop()
       throw error
@@ -90,19 +116,27 @@ export function make(options: {
     clearTimeout(idle)
     const stopping = current
     current = undefined
-    stale = false
     const backend = await stopping?.catch(() => undefined)
-    await backend?.rpc.stop()
+    await Promise.all([backend, ...draining].map((item) => item?.rpc.stop()))
+    draining.clear()
   }
 
   async function settle() {
     const checked = current
     const backend = await checked?.catch(() => undefined)
-    if (current === checked && !(backend && busy(backend))) await stop()
+    if (current === checked && backend && !busy(backend)) {
+      current = undefined
+      await backend.rpc.stop()
+    }
   }
 
   function touch() {
-    if (stale) return void settle()
+    for (const backend of draining) {
+      if (busy(backend)) continue
+      draining.delete(backend)
+      void backend.rpc.stop()
+    }
+    if (!current) return
     clearTimeout(idle)
     idle = setTimeout(async () => {
       await settle()
@@ -112,7 +146,6 @@ export function make(options: {
   }
 
   async function get(): Promise<Backend> {
-    if (stale) await settle()
     current ??= launch()
     touch()
     return current
@@ -122,6 +155,7 @@ export function make(options: {
     get,
     touch,
     stop,
+    stats: () => ({ starts, startupMs, version, running: !!current, draining: draining.size }),
     // Signs in ahead of the first message. Resuming a conversation that does not exist does that and saves nothing.
     async warm() {
       if (current) return
@@ -135,10 +169,16 @@ export function make(options: {
         .catch(() => {})
     },
     // The account changed or a conversation is stuck. Other sessions finish their turns first.
-    async recycle() {
-      if (!current) return
-      stale = true
-      await settle()
+    async recycle(expected?: Backend) {
+      const previous = current
+      if (expected && ((await previous?.catch(() => undefined)) !== expected || previous !== current)) return
+      current = undefined
+      clearTimeout(idle)
+      const backend = await previous?.catch(() => undefined)
+      if (!backend) return
+      backend.retired = true
+      draining.add(backend)
+      touch()
     },
   }
 }

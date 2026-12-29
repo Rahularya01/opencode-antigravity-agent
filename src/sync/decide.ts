@@ -6,9 +6,9 @@ import type { Checkpoint, Record } from "./record"
 export type Decision = { readonly kind: "fresh" | "changed" | "catch-up" | "continue"; readonly start: number }
 
 // Compares OpenCode's history with what the Antigravity conversation has already seen.
-export function decide(prompt: LanguageModelV3Prompt, record?: Record): Decision {
+export function decide(prompt: LanguageModelV3Prompt, record?: Record, standard?: ReturnType<typeof group>): Decision {
   const saved = record?.history ?? []
-  const groups = group(prompt, record?.interrupted ? saved : undefined)
+  const groups = record?.interrupted ? group(prompt, saved) : (standard ?? group(prompt))
   if (saved.length === 0) return { kind: "fresh", start: 0 }
 
   let matched = 0
@@ -39,8 +39,7 @@ export interface Boundary {
 }
 
 // The latest finished turn both sides share. A branch must not end between a tool call and its result.
-export function boundary(prompt: LanguageModelV3Prompt, record?: Record): Boundary | undefined {
-  const groups = group(prompt)
+export function boundary(prompt: LanguageModelV3Prompt, record?: Record, groups = group(prompt)): Boundary | undefined {
   const history = record?.history ?? []
   const pending = new Set<string>()
   let found: Boundary | undefined

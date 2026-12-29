@@ -45,7 +45,8 @@ export function patch(call: ToolCall) {
   const chunks: string[] = []
   for (const change of changes(call)) {
     const before = change.before ?? ""
-    if (/[\n\r]/.test(change.path) || before === change.after || before.length + change.after.length > 1_000_000) continue
+    if (/[\n\r]/.test(change.path) || before === change.after || before.length + change.after.length > 1_000_000)
+      continue
     const old = before.split(/\r?\n/)
     const next = change.after.split(/\r?\n/)
     if (change.before === undefined || change.before === null) {
@@ -72,7 +73,18 @@ export function patch(call: ToolCall) {
   return clip(["*** Begin Patch", ...chunks, "*** End Patch"].join("\n"))
 }
 
-type Kind = "read" | "list" | "glob" | "grep" | "shell" | "edit" | "websearch" | "webfetch" | "subagent" | "mcp" | "other"
+type Kind =
+  | "read"
+  | "list"
+  | "glob"
+  | "grep"
+  | "shell"
+  | "edit"
+  | "websearch"
+  | "webfetch"
+  | "subagent"
+  | "mcp"
+  | "other"
 
 const NAMES: readonly (readonly [RegExp, Kind])[] = [
   [/^(list_dir|list_directory|list_files|ls)$/, "list"],
@@ -91,7 +103,10 @@ function details(call: ToolCall) {
   const field = (...keys: string[]) => {
     for (const key of keys) if (typeof args[key] === "string") return args[key]
   }
-  const name = (call.name ?? "").replace(/([a-z])([A-Z])/g, "$1_$2").toLowerCase().replace(/[^\w-]/g, "_")
+  const name = (call.name ?? "")
+    .replace(/([a-z])([A-Z])/g, "$1_$2")
+    .toLowerCase()
+    .replace(/[^\w-]/g, "_")
   const command = field("CommandLine", "command", "Command", "cmd")
   const path =
     field("Path", "path", "AbsolutePath", "FilePath", "TargetFile", "DirectoryPath", "SearchPath", "SearchDirectory") ??
@@ -157,7 +172,9 @@ export function card(call: ToolCall): Card {
 export function output(call: ToolCall) {
   const change = patch(call)
   if (change) return change
-  const text = call.content?.flatMap((item) => (item.type === "content" && item.content?.text ? [item.content.text] : []))
+  const text = call.content?.flatMap((item) =>
+    item.type === "content" && item.content?.text ? [item.content.text] : [],
+  )
   if (text && text.length > 0) return clip(text.join("\n"))
   if (typeof call.rawOutput === "string" && call.rawOutput) return clip(call.rawOutput)
   return call.title || call.status || "Completed"

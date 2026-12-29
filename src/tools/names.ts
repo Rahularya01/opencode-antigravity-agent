@@ -8,7 +8,7 @@ const digest = (value: string, length: number) => createHash("sha256").update(va
 // Sessions share one Antigravity process, which renames the tools of servers that share a name. The same session and
 // tools always get the same name, so a resumed conversation keeps its tool names and prompt cache.
 export const server = (session: string, tools: readonly LanguageModelV3FunctionTool[]) =>
-  `opencode_${digest(JSON.stringify([session, tools]), 6)}`
+  `opencode_${digest(JSON.stringify([session, tools]), 12)}`
 
 export const prefix = (server: string) => `mcp_${server}_`
 

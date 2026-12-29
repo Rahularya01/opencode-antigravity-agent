@@ -80,11 +80,21 @@ export function make(push: (part: LanguageModelV3StreamPart) => void, native: Na
         case "tool_call_update":
           return tool(update)
         case "plan": {
-          const todos = (update.entries ?? []).map((entry) => ({ content: entry.content, status: entry.status, priority: "medium" }))
+          const todos = (update.entries ?? []).map((entry) => ({
+            content: entry.content,
+            status: entry.status,
+            priority: "medium",
+          }))
           if (todos.length === 0) return
           close()
           const toolCallId = `plan_${crypto.randomUUID()}`
-          push({ type: "tool-call", toolCallId, toolName: "todowrite", input: JSON.stringify({ todos }), providerExecuted: true })
+          push({
+            type: "tool-call",
+            toolCallId,
+            toolName: "todowrite",
+            input: JSON.stringify({ todos }),
+            providerExecuted: true,
+          })
           push({ type: "tool-result", toolCallId, toolName: "todowrite", result: "Updated." })
         }
       }

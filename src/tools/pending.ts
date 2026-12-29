@@ -12,7 +12,6 @@ interface Entry extends Call {
   // Handed to OpenCode as a tool call.
   taken: boolean
   answer?: (result: Result) => void
-  result?: Result
 }
 
 interface Request {
@@ -45,24 +44,26 @@ export function make(input: {
     requests.splice(requests.indexOf(request), 1)
     // The MCP request holds the arguments Antigravity finally settled on.
     if (!entry.taken) entry.input = request.input
-    if (entry.result) {
-      remove(entry)
-      return request.answer(entry.result)
-    }
     entry.answer = request.answer
     if (!entry.taken) input.waiting()
   }
 
-  function find<T extends { name: string; input: Record<string, unknown> }>(items: readonly T[], like: Omit<Call, "id">) {
-    const named = items.filter((item) => item.name === like.name)
-    return named.find((item) => isDeepStrictEqual(item.input, like.input)) ?? named[0]
+  function find<T extends { name: string; input: Record<string, unknown> }>(
+    items: readonly T[],
+    like: Omit<Call, "id">,
+  ) {
+    return items.find((item) => item.name === like.name && isDeepStrictEqual(item.input, like.input))
   }
 
   function report(id: string, name: string, args: Record<string, unknown>) {
     if (settled.has(id)) return
     const known = calls.find((call) => call.id === id)
     if (known) {
-      if (!known.taken && !known.answer) known.input = args
+      if (!known.taken && !known.answer && known.name === name) {
+        known.input = args
+        const request = find(requests, known)
+        if (request) pair(known, request)
+      }
       return
     }
     const entry: Entry = { id, name, input: args, taken: false }
@@ -90,16 +91,15 @@ export function make(input: {
         if (entry) pair(entry, request)
       })
     },
-    // Every reported call OpenCode has not seen, so it can run parallel calls together.
+    // Batch confirmed calls only. ACP arguments can change before MCP dispatch.
     take(): Call[] {
-      const fresh = calls.filter((call) => !call.taken)
+      const fresh = calls.filter((call) => !call.taken && call.answer)
       for (const call of fresh) call.taken = true
       return fresh.map(({ id, name, input }) => ({ id, name, input }))
     },
     resolve(id: string, result: Result) {
       const entry = calls.find((call) => call.id === id)
       if (!entry) return
-      entry.result = result
       if (!entry.answer) return
       remove(entry)
       entry.answer(result)
@@ -114,6 +114,7 @@ export function make(input: {
         remove(entry)
         entry.answer?.(failed("Cancelled."))
       }
+      settled.clear()
     },
   }
 }

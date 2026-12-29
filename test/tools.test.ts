@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test"
+import { join, resolve } from "node:path"
 import { parseModels, parseUsage } from "../src/agy/cli"
 import { instructions } from "../src/instructions"
 import { content } from "../src/language-model/convert-message"
@@ -17,12 +18,13 @@ test("pairs a tool call with its MCP request in either order", async () => {
   pending.report("2", "read", { path: "b" })
   const second = pending.request("read", { path: "b" })
   expect(waiting).toBe(1)
-  expect(pending.take().map((call) => call.id)).toEqual(["1", "2"])
+  expect(pending.take().map((call) => call.id)).toEqual(["2"])
   pending.resolve("2", result("B"))
   expect(await second).toEqual(result("B"))
-  // The result of a parallel call can arrive before Antigravity makes the call.
+  const first = pending.request("read", { path: "a" })
+  expect(pending.take().map((call) => call.id)).toEqual(["1"])
   pending.resolve("1", result("A"))
-  expect(await pending.request("read", { path: "a" })).toEqual(result("A"))
+  expect(await first).toEqual(result("A"))
   // Updates that follow a result are not new calls.
   pending.report("1", "read", { path: "a" })
   expect(pending.take()).toEqual([])
@@ -33,6 +35,21 @@ test("pairs a tool call with its MCP request in either order", async () => {
   expect(call).toMatchObject({ name: "read", input: { path: "c" } })
   pending.clear()
   expect((await silent).isError).toBe(true)
+})
+
+test("never dispatch speculative arguments or reuse a result for a different request", async () => {
+  const p = make({ waiting() {} })
+  p.report("b", "read", { path: "b" })
+  const c = p.request("read", { path: "c" })
+  expect(p.take()).toEqual([])
+  p.report("b", "read", { path: "c" })
+  p.report("d", "read", { path: "c" })
+  const d = p.request("read", { path: "c" })
+  expect(p.take().map((call) => call.id)).toEqual(["b", "d"])
+  p.resolve("d", result("second"))
+  p.resolve("b", result("first"))
+  expect(await Promise.all([c, d])).toEqual([result("first"), result("second")])
+  p.clear()
 })
 
 test("the tool server needs its token and refuses web pages and unknown tools", async () => {
@@ -53,7 +70,9 @@ test("the tool server needs its token and refuses web pages and unknown tools", 
     const list = (await (await rpc("tools/list", {})).json()) as any
     expect(list.result.tools[0].name).toMatch(/^[\w-]+$/)
     expect(list.result.tools[0]._meta).toEqual({ "antigravity/alwaysLoad": true })
-    expect(((await (await rpc("tools/call", { name: Names.short(name, id) })).json()) as any).result).toEqual(result(name))
+    expect(((await (await rpc("tools/call", { name: Names.short(name, id) })).json()) as any).result).toEqual(
+      result(name),
+    )
     expect(((await (await rpc("tools/call", { name: "shell" })).json()) as any).error.code).toBe(-32602)
     // Another session's name does not open these tools, and closing the session takes them away.
     const other = await fetch(url.replace(id, "opencode_other"), {
@@ -73,15 +92,15 @@ test("the tool server needs its token and refuses web pages and unknown tools", 
 test("maps Antigravity's tools to OpenCode permissions", () => {
   const ask = (name: string, rawInput: object) =>
     asks({ toolCallId: "1", name, rawInput }, "/work/app").map((item) => [item.action, ...item.resources])
-  expect(ask("write_file", { Path: "/work/app/src/a.ts", Content: "x" })).toEqual([["edit", "src/a.ts"]])
+  expect(ask("write_file", { Path: "/work/app/src/a.ts", Content: "x" })).toEqual([["edit", join("src", "a.ts")]])
   expect(ask("write_file", { Path: "/work/app/..hidden", Content: "x" })).toEqual([["edit", "..hidden"]])
   expect(ask("edit_file", { Path: "/etc/hosts", Target: "a", Replacement: "b" })).toEqual([
-    ["external_directory", "/etc/*"],
-    ["edit", "/etc/hosts"],
+    ["external_directory", resolve("/etc/*")],
+    ["edit", resolve("/etc/hosts")],
   ])
   expect(ask("read_file", { Path: "../other/.env" })).toEqual([
-    ["external_directory", "/work/other/*"],
-    ["read", "/work/other/.env"],
+    ["external_directory", resolve("/work/other/*")],
+    ["read", resolve("/work/other/.env")],
   ])
   expect(ask("run_command", { CommandLine: "rm -rf x" })).toEqual([["shell", "rm -rf x"]])
   expect(ask("call_mcp_tool", { ServerName: "blender", ToolName: "render" })).toEqual([["blender_render", "*"]])
@@ -89,16 +108,28 @@ test("maps Antigravity's tools to OpenCode permissions", () => {
 })
 
 test("draws Antigravity's tools as OpenCode cards", () => {
-  const edit = { toolCallId: "1", name: "edit_file", rawInput: { Path: "a.ts", Target: "a\nold\nz", Replacement: "a\nnew\nz" } }
+  const edit = {
+    toolCallId: "1",
+    name: "edit_file",
+    rawInput: { Path: "a.ts", Target: "a\nold\nz", Replacement: "a\nnew\nz" },
+  }
   expect(patch(edit)).toBe("*** Begin Patch\n*** Update File: a.ts\n@@\n a\n-old\n+new\n z\n*** End Patch")
   expect(card(edit).name).toBe("patch")
   expect(card({ toolCallId: "1", name: "read_file", rawInput: { Path: "a", StartLine: 5, EndLine: 9 } })).toEqual({
     name: "read",
     input: { path: "a", offset: 5, limit: 5 },
   })
-  const secret = card({ toolCallId: "1", name: "call_mcp_tool", rawInput: { ServerName: "x", ToolName: "y", Arguments: { token: "SECRET" } } })
+  const secret = card({
+    toolCallId: "1",
+    name: "call_mcp_tool",
+    rawInput: { ServerName: "x", ToolName: "y", Arguments: { token: "SECRET" } },
+  })
   expect(JSON.stringify(secret)).not.toContain("SECRET")
-  const plan = { toolCallId: "1", name: "write_file", rawInput: { Content: "# Plan", ArtifactMetadata: { UserFacing: true } } }
+  const plan = {
+    toolCallId: "1",
+    name: "write_file",
+    rawInput: { Content: "# Plan", ArtifactMetadata: { UserFacing: true } },
+  }
   expect(artifact(plan)).toEqual({ text: "# Plan" })
   expect(artifact(edit)).toBeUndefined()
 })
@@ -108,7 +139,9 @@ test("reads the model list and usage limits", () => {
     { id: "x", name: "X", efforts: ["low", "high"] },
     { id: "plain", name: "Plain (Beta)", efforts: [] },
   ])
-  const limits = parseUsage("G\tWeekly Limit Remaining\t94%\t2030-01-01T00:00:00Z\nG\tFive Hour Limit Remaining\t100%\t\n")
+  const limits = parseUsage(
+    "G\tWeekly Limit Remaining\t94%\t2030-01-01T00:00:00Z\nG\tFive Hour Limit Remaining\t100%\t\n",
+  )
   expect(limits[1]).toEqual({ group: "G", window: "Five Hour Limit", remaining: "100%" })
   expect(format(limits)).toContain("G · Weekly Limit: 94% left, resets ")
   expect(format([])).toContain("no usage limits")

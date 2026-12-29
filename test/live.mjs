@@ -20,11 +20,20 @@ function run(prompt, ...args) {
     { cwd: project, encoding: "utf8", timeout: 180_000 },
   )
   if (result.error) throw result.error
-  const events = result.stdout.split("\n").filter((line) => line.startsWith("{")).map((line) => JSON.parse(line))
-  assert(!events.some((event) => event.type === "error") && events.length > 0, result.stdout.slice(-2000) + result.stderr.slice(-2000))
+  const events = result.stdout
+    .split("\n")
+    .filter((line) => line.startsWith("{"))
+    .map((line) => JSON.parse(line))
+  assert(
+    !events.some((event) => event.type === "error") && events.length > 0,
+    result.stdout.slice(-2000) + result.stderr.slice(-2000),
+  )
   return {
     session: events[0].sessionID,
-    text: events.filter((event) => event.type === "text").map((event) => event.part.text).join(""),
+    text: events
+      .filter((event) => event.type === "text")
+      .map((event) => event.part.text)
+      .join(""),
     tools: events.filter((event) => event.type === "tool_use").map((event) => event.part.tool),
   }
 }
@@ -32,7 +41,10 @@ function run(prompt, ...args) {
 try {
   const marker = randomUUID().slice(0, 8)
   writeFileSync(join(project, "note.txt"), `Marker: ${marker}`)
-  writeFileSync(join(project, "opencode.json"), JSON.stringify({ plugins: [pathToFileURL(fileURLToPath(new URL("../", import.meta.url))).href] }))
+  writeFileSync(
+    join(project, "opencode.json"),
+    JSON.stringify({ plugins: [pathToFileURL(fileURLToPath(new URL("../", import.meta.url))).href] }),
+  )
   const first = run("Read note.txt with OpenCode's read tool, then reply with only the marker.")
   assert(first.tools.includes("read") && first.text.includes(marker), JSON.stringify(first))
   const second = run("Repeat the marker without calling a tool.", "--session", first.session)

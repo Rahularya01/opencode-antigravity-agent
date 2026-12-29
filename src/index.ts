@@ -1,4 +1,4 @@
-import { Plugin } from "@opencode/plugin"
+import type { Plugin } from "@opencode/plugin"
 import { createHash } from "node:crypto"
 import packageJson from "../package.json" with { type: "json" }
 import { real, type Interface as Cli } from "./agy/cli"
@@ -11,38 +11,36 @@ import * as AntigravityProvider from "./provider"
 import { make as makeSessions } from "./sessions"
 import { asks } from "./tools/native"
 import * as UsageCommand from "./usage-command"
+import { config } from "./config"
 
 const { ID } = AntigravityProvider
 const TITLE_MS = 30_000
 // Projects that used Antigravity this recently start its process before the first message.
 const RECENT_MS = 7 * 24 * 60 * 60_000
-const MODES = new Set(["default", "accept-edits", "auto", "plan"])
-
-function parseModes(value: unknown): Record<string, string> {
-  // Antigravity's plan mode backs up the limits of OpenCode's Plan agent.
-  const modes: Record<string, string> = { plan: "plan" }
-  if (!value || typeof value !== "object") return modes
-  for (const [agent, mode] of Object.entries(value)) {
-    if (!MODES.has(mode)) throw new Error(`Antigravity mode for "${agent}" must be one of ${[...MODES].join(", ")}`)
-    modes[agent] = mode
-  }
-  return modes
-}
 
 // Tests pass a fake `agy` here.
-export const make = (fake?: Cli) =>
-  Plugin.define({
+export function make(fake?: Cli): Plugin.Plugin {
+  return {
     id: "local.provider.antigravity",
     async setup(ctx) {
       const lifetime = new AbortController()
-      const modes = parseModes(ctx.options.modes)
-      const cli = fake ?? real(typeof ctx.options.executable === "string" ? ctx.options.executable : undefined)
+      const options = config(ctx.options)
+      const { modes } = options
+      const cli = fake ?? real(options.executable)
+      for (const [agent, mode] of Object.entries(modes))
+        if (mode === "auto" || mode === "accept-edits")
+          console.warn(`Antigravity Agent: ${agent} uses ${mode}. Some native calls bypass OpenCode approval.`)
       const scope = { providerID: ID }
 
       async function permission(input: { sessionID: string; agent: string; tool: ToolCall }): Promise<Permission> {
         try {
           for (const ask of asks(input.tool, ctx.location.directory))
-            await ctx.permission.assert({ sessionID: input.sessionID, agent: input.agent || undefined, ...ask } as never)
+            await ctx.permission.assert({
+              sessionID: input.sessionID,
+              agent: input.agent || undefined,
+              ...ask,
+              metadata: { ...ask.metadata, runtime: "Antigravity CLI" },
+            })
           return "allow"
         } catch (error) {
           // A rule or a rejection with feedback refuses one call. A plain rejection stops the turn.
@@ -50,7 +48,7 @@ export const make = (fake?: Cli) =>
         }
       }
 
-      const catalog = await AntigravityProvider.register(ctx, cli, lifetime.signal)
+      const catalog = await AntigravityProvider.register(ctx, cli, lifetime.signal, options)
       const sessions = makeSessions({
         cli,
         permission,
@@ -58,25 +56,41 @@ export const make = (fake?: Cli) =>
         directory: ctx.location.directory,
         version: packageJson.version,
         context: catalog.context,
+        account: catalog.account,
+        hostIdleMs: options.hostIdleMs,
+        idleMs: options.idleMs,
+        inactivityMs: options.inactivityMs,
+        debug: options.debug,
       })
+      catalog.onChange(sessions.recycle)
       const usedKey = `used/${createHash("sha256").update(ctx.location.directory).digest("hex").slice(0, 16)}`
       let marked = 0
-      const run: typeof sessions.run = (request, signal) => {
+      const run: typeof sessions.run = async (request, signal) => {
+        await catalog.ready()
         // Hourly is precise enough.
         if (Date.now() - marked > 60 * 60_000) {
           marked = Date.now()
           void ctx.storage.set(usedKey, marked).catch(() => {})
         }
-        return sessions.run(request, signal)
+        const model = catalog.resolve(request.model)
+        return sessions.run(
+          {
+            ...request,
+            model,
+            mode: modes[request.agent] ?? "default",
+            effort: request.effort ?? options.efforts[request.agent],
+          },
+          signal,
+        )
       }
       const project = JSON.stringify([ctx.location.directory, ctx.location.workspaceID])
       const unload = Current.load(project, run)
       // The first real message reports any problem.
-      const warm = () => void (cli.which() && sessions.warm().catch(() => {}))
+      const warm = () => void (options.warmup !== "off" && cli.which() && sessions.warm().catch(() => {}))
       const used = await ctx.storage.get(usedKey)
-      if (typeof used === "number" && Date.now() - used < RECENT_MS) warm()
+      if (options.warmup === "always" || (typeof used === "number" && Date.now() - used < RECENT_MS)) warm()
       await Instructions.register(ctx, ID)
-      await UsageCommand.register(ctx, cli)
+      const commands = await UsageCommand.register(ctx, cli, sessions, catalog, options, lifetime.signal)
 
       await ctx.aisdk.hook(
         "sdk",
@@ -117,7 +131,10 @@ export const make = (fake?: Cli) =>
         "title",
         async (event) => {
           const title = await sessions.title(event.sessionID, TITLE_MS)
-          if (title) return void (event.result = title)
+          if (title) {
+            event.result = title
+            return
+          }
           const messages = await ctx.session.context({ sessionID: event.sessionID })
           const first = messages.find((message) => message.type === "user")
           event.result = first?.text.trim().split(/\r?\n/)[0]?.slice(0, 72) || "Antigravity chat"
@@ -141,16 +158,27 @@ export const make = (fake?: Cli) =>
             "session.model.selected",
             "session.deleted",
             "credential.switched",
+            "form.replied",
+            "form.cancelled",
           ],
           signal: lifetime.signal,
         })
         for await (const event of events) {
-          if (event.type === "session.deleted") await sessions.remove(event.data.sessionID)
+          if (event.type === "form.replied" || event.type === "form.cancelled") {
+            void commands
+              .settle(
+                event.data.id,
+                event.data.sessionID,
+                event.type === "form.replied" && event.data.answer.action === "delete",
+              )
+              .catch(() => console.warn("Antigravity conversation cleanup failed."))
+          } else if (event.type === "session.deleted")
+            await sessions.remove(event.data.sessionID).catch(() => console.warn("Antigravity session removal failed."))
           // The user may have just signed in, or switched account.
           else if (event.type === "credential.switched") {
             if (event.data.integrationID !== ID) continue
             void sessions.recycle()
-            void catalog.refresh()
+            void catalog.switched()
           } else if (event.type === "session.created") {
             if (event.data.model?.providerID === ID && event.data.location.directory === ctx.location.directory) warm()
           } else if (event.type === "session.model.selected") {
@@ -168,6 +196,7 @@ export const make = (fake?: Cli) =>
         await unload(sessions.close)
       }
     },
-  })
+  }
+}
 
 export default make()

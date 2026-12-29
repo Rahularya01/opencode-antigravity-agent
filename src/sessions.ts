@@ -16,11 +16,14 @@ import * as Stream from "./language-model/convert-stream"
 import { make as makeSystem } from "./language-model/system-prompt"
 import * as Usage from "./language-model/usage"
 import { build } from "./sync/checkpoints"
-import { boundary, decide } from "./sync/decide"
+import { decide } from "./sync/decide"
+import { analyze, type Step, type Plan } from "./sessions/recovery"
+import { exclusive, titles, type Queue } from "./sessions/lifecycle"
+import { TurnMetrics } from "./sessions/turn"
 import * as SessionRecord from "./sync/record"
 import * as Names from "./tools/names"
 import { make as makePending, type Pending } from "./tools/pending"
-import { collect, type Result } from "./tools/result"
+import { collect } from "./tools/result"
 import { make as makeToolServer } from "./tools/server"
 
 // Only frees memory in the shared process. The next message reopens the conversation in milliseconds.
@@ -52,6 +55,10 @@ export interface Dependencies {
   readonly context: (model: string, size: number) => void
   readonly parkMs?: number
   readonly hostIdleMs?: number
+  readonly idleMs?: number
+  readonly inactivityMs?: number
+  readonly account?: () => string | undefined
+  readonly debug?: boolean
 }
 
 interface Live {
@@ -67,25 +74,17 @@ interface Live {
   park?: ReturnType<typeof setTimeout>
 }
 
-interface Entry {
-  queue: Promise<unknown>
+interface Entry extends Queue {
+  readonly id?: string
+  account?: string
   live?: Live
   record?: SessionRecord.Record
   agent: string
   idle?: ReturnType<typeof setTimeout>
   active?: AbortController
-  title?: string
-  titled?: (title: string) => void
+  titles: ReturnType<typeof titles>
+  metrics?: TurnMetrics
 }
-
-interface Plan {
-  readonly source: Source
-  readonly start: number
-  readonly results?: ReadonlyMap<string, Result>
-}
-
-// Settings that need the conversation reopened to change. Model, effort and mode change on the open one.
-const launch = (request: Request) => JSON.stringify([request.system, request.tools])
 
 const warn = (error: unknown) => console.warn("Antigravity Agent:", error instanceof Error ? error.message : error)
 
@@ -98,20 +97,24 @@ export function make(deps: Dependencies) {
   const host = makeHost({ ...deps, idleMs: deps.hostIdleMs })
   const toolServer = makeToolServer()
   let closed = false
+  let debug = deps.debug ?? false
+  let rebuilds = 0
+  const account = () => deps.account?.()
 
   function entryFor(sessionID?: string) {
     const existing = sessionID === undefined ? undefined : entries.get(sessionID)
     if (existing) return existing
-    const entry: Entry = { queue: Promise.resolve(), agent: "" }
+    const entry: Entry = {
+      id: sessionID,
+      queue: Promise.resolve(),
+      queued: 0,
+      agent: "",
+      titles: titles(),
+      account: account(),
+    }
     if (sessionID === undefined) temporary.add(entry)
     else entries.set(sessionID, entry)
     return entry
-  }
-
-  function exclusive<A>(entry: Entry, run: () => Promise<A>): Promise<A> {
-    const result = entry.queue.then(run)
-    entry.queue = result.catch(() => {})
-    return result
   }
 
   // The turn ends before its calls are answered, because an answer could start another model call.
@@ -134,19 +137,32 @@ export function make(deps: Dependencies) {
     toolServer.withdraw(live.server)
   }
 
-  function arm(entry: Entry, delay = IDLE_MS) {
+  function arm(entry: Entry, delay = deps.idleMs ?? IDLE_MS) {
     clearTimeout(entry.idle)
-    entry.idle = setTimeout(() => void exclusive(entry, () => stop(entry)).catch(warn), delay)
-    entry.idle.unref?.()
+    const timer = setTimeout(
+      () =>
+        void exclusive(entry, async () => {
+          if (entry.idle !== timer || entry.queued > 1) return
+          await stop(entry)
+          if (entry.queued === 1 && entry.id && entries.get(entry.id) === entry) {
+            entry.titles.finish()
+            entries.delete(entry.id)
+          }
+        }).catch(warn),
+      delay,
+    )
+    entry.idle = timer
+    timer.unref?.()
   }
 
   async function closeEntry(entry: Entry) {
+    entry.titles.finish()
     entry.active?.abort(new Error("OpenCode reloaded its plugins during this reply. Send a message to continue."))
     await exclusive(entry, () => stop(entry)).catch(warn)
     clearTimeout(entry.idle)
   }
 
-  async function open(entry: Entry, request: Request, source: Source): Promise<Live> {
+  async function open(entry: Entry, request: Step, source: Source): Promise<Live> {
     let session: Session | undefined
     const pending = makePending({ waiting: () => session?.toolsWaiting() })
     const server = Names.server(request.sessionID ?? randomUUID(), request.tools)
@@ -154,6 +170,7 @@ export function make(deps: Dependencies) {
     try {
       session = await start({
         host,
+        inactivityMs: deps.inactivityMs ?? 300_000,
         directory: deps.directory,
         source,
         servers,
@@ -162,55 +179,49 @@ export function make(deps: Dependencies) {
           // OpenCode asks for its own tools when it runs them.
           if (Names.own(tool, server)) return "allow"
           // A side call only writes text, such as a summary.
-          if (!request.sessionID) return "deny"
-          const decision = await deps.permission({ sessionID: request.sessionID, agent: entry.agent, tool })
-          // The user said no without a reason, which stops the turn as it does for OpenCode's own tools.
-          if (decision === "cancel") void session?.cancel()
-          return decision
+          if (!entry.id) return "deny"
+          return deps.permission({ sessionID: entry.id, agent: entry.agent, tool })
         },
         title(title) {
-          entry.title = title
-          entry.titled?.(title)
+          entry.titles.finish(title)
         },
       })
     } catch (error) {
       toolServer.withdraw(server)
       throw error
     }
-    return { session, pending, server, launch: launch(request), native: new Map(), usage: Usage.make() }
+    return { session, pending, server, launch: request.launch, native: new Map(), usage: Usage.make() }
   }
 
-  const sourceRecord = async (sessionID: string) => entries.get(sessionID)?.record ?? (await records.get(sessionID))
+  async function sourceRecord(sessionID: string) {
+    const record = entries.get(sessionID)?.record ?? (await records.get(sessionID))
+    return record?.account === account() ? record : undefined
+  }
 
-  // Continue from the latest finished turn both sides share, in a copy of that conversation.
-  function branch(request: Request, record?: SessionRecord.Record): Plan & { history: readonly SessionRecord.Checkpoint[] } {
-    const shared = boundary(request.prompt, record)
-    if (!record || !shared) return { source: { type: "new" }, start: 0, history: [] }
-    return {
-      source: { type: "fork", id: record.agySessionID, messageID: shared.messageID },
-      start: shared.start,
-      history: shared.history,
+  async function prepare(entry: Entry, request: Step): Promise<Plan> {
+    if (!request.sessionID) return request.branch(request.sourceID ? await sourceRecord(request.sourceID) : undefined)
+    if (entry.account !== account()) {
+      await stop(entry)
+      entry.record = undefined
+      entry.account = account()
+      entry.metrics = undefined
     }
-  }
-
-  async function prepare(entry: Entry, request: Request): Promise<Plan & { history?: readonly SessionRecord.Checkpoint[] }> {
-    if (!request.sessionID) return branch(request, request.sourceID ? await sourceRecord(request.sourceID) : undefined)
 
     const live = entry.live
     if (live) {
       // A change of agent, tools or instructions waits for an open turn to end. A step without tools (the step limit)
       // does not, because the open conversation still offers them.
       const parked = live.waiting && live.session.running && request.tools.length > 0
-      if (live.session.ended || (live.launch !== launch(request) && !parked)) await stop(entry)
+      if (live.session.ended || (live.launch !== request.launch && !parked)) await stop(entry)
     }
-    entry.record ??= await records.get(request.sessionID)
-    const decision = decide(request.prompt, entry.record)
+    entry.record ??= await sourceRecord(request.sessionID)
+    const decision = decide(request.prompt, entry.record, request.history)
     if (decision.kind === "fresh" || decision.kind === "changed") {
       await stop(entry)
       const previous = entry.record
       entry.record = undefined
-      if (decision.kind === "changed") return branch(request, previous)
-      if (!previous && request.sourceID) return branch(request, await sourceRecord(request.sourceID))
+      if (decision.kind === "changed") return request.branch(previous)
+      if (!previous && request.sourceID) return request.branch(await sourceRecord(request.sourceID))
       return { source: { type: "new" }, start: 0 }
     }
     const plan: Plan = { source: { type: "resume", id: entry.record!.agySessionID }, start: decision.start }
@@ -225,8 +236,12 @@ export function make(deps: Dependencies) {
     return { ...plan, start: end, results }
   }
 
-  async function turn(entry: Entry, request: Request, signal: AbortSignal) {
+  async function turn(entry: Entry, inputRequest: Request, signal: AbortSignal) {
+    signal.throwIfAborted()
+    const started = performance.now()
+    const request = analyze(inputRequest)
     const plan = await prepare(entry, request)
+    const opening = !entry.live
     let start = plan.start
     signal.throwIfAborted()
     if (!entry.live) {
@@ -242,24 +257,33 @@ export function make(deps: Dependencies) {
     live.waiting = undefined
 
     const input = content(request.prompt, start)
-    const previous = session.restored ? (entry.record?.history ?? plan.history) : undefined
+    const rebuilt = opening && !session.restored
+    if (rebuilt) rebuilds++
+    const previous = rebuilt ? undefined : (entry.record?.history ?? plan.history)
+    if (!plan.results || !entry.metrics) {
+      entry.metrics = new TurnMetrics(request, started, rebuilt ? "rebuilt" : opening ? plan.source.type : "continued")
+    }
+    const metrics = entry.metrics
+    metrics.resume(request, started)
     const stream = Stream.make(request.emit, live.native, live.server)
     const reply: Array<LanguageModelV3TextPart | LanguageModelV3ToolCallPart> = []
     let state: "failed" | "finished" | "parked" | "interrupted" = "failed"
     let messageID: string | undefined
     // Set before the first await, so a failure cannot leave the old record next to new input.
     const save = async () => {
-      if (!request.sessionID) return
+      if (!request.sessionID || entry.account !== account()) return
       if (state === "failed") entry.record = undefined
       else {
         if (stream.text) reply.unshift({ type: "text", text: stream.text })
         const history = build({
           prompt: request.prompt,
+          groups: request.history,
           previous: previous && { agySessionID: session.id, directory: deps.directory, history: previous },
           reply: state === "interrupted" ? [] : reply,
           messageID: state === "finished" ? messageID : undefined,
         })
         entry.record = {
+          account: entry.account,
           agySessionID: session.id,
           directory: deps.directory,
           history,
@@ -271,9 +295,10 @@ export function make(deps: Dependencies) {
     }
 
     try {
+      if (entry.account !== account()) throw new Error("Antigravity account changed. Send your message again.")
       if (plan.results) {
         // The user wrote while the tools ran. Send it first, so it reaches the model together with the results.
-        if (input.length > 0) session.steer(input)
+        if (input.length > 0) await session.steer(input, signal)
         for (const [id, result] of plan.results) pending.resolve(id, result)
       } else {
         usage.reset()
@@ -289,8 +314,13 @@ export function make(deps: Dependencies) {
             reply.push({ type: "tool-call", toolCallId: call.id, toolName: call.name, input: call.input })
           stream.end("Still running in Antigravity.")
           stream.calls(calls)
-          request.emit({ type: "finish", finishReason: { unified: "tool-calls", raw: "tool_use" }, usage: usage.step() })
+          request.emit({
+            type: "finish",
+            finishReason: { unified: "tool-calls", raw: "tool_use" },
+            usage: usage.step(),
+          })
           state = "parked"
+          metrics.park(calls.length)
           live.waiting = calls.map((call) => call.id)
           // Cancelling costs no model call, and the next step hands the results over in a new prompt.
           live.park = setTimeout(() => {
@@ -300,14 +330,20 @@ export function make(deps: Dependencies) {
         }
         if (event.type === "end") {
           stream.end("Antigravity ended the turn without reporting a result.")
-          request.emit({ type: "finish", finishReason: Stream.finishReason(event.result.stopReason), usage: usage.step() })
+          request.emit({
+            type: "finish",
+            finishReason: Stream.finishReason(event.result.stopReason),
+            usage: usage.step(),
+          })
           state = "finished"
           pending.clear()
           return
         }
         const update = event.update
+        metrics.update(update)
         if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
           const call = Names.own(update, live.server)
+          if (!call && update.sessionUpdate === "tool_call") metrics.native++
           if (call) {
             const name = Names.original(call.name, request.tools, live.server)
             if (update.status === "failed") pending.drop(update.toolCallId)
@@ -317,7 +353,7 @@ export function make(deps: Dependencies) {
         if (update.sessionUpdate === "agent_message_chunk" && update.messageId) messageID = update.messageId
         if (update.sessionUpdate === "usage_update") {
           usage.update(update._meta?.antigravity?.turnUsage, update.used)
-          if (update.size) deps.context(request.model, update.size)
+          if (update.size && entry.account === account()) deps.context(request.model, update.size)
         }
         stream.update(update)
       }
@@ -325,6 +361,8 @@ export function make(deps: Dependencies) {
       if (signal.aborted) state = "interrupted"
       throw error
     } finally {
+      metrics.elapsedMs = Math.round(performance.now() - metrics.started)
+      if (debug) console.info("Antigravity Agent", { state, ...metrics })
       try {
         if (state === "failed" || state === "interrupted") await interrupt(entry)
       } finally {
@@ -347,6 +385,8 @@ export function make(deps: Dependencies) {
       const entry = entryFor(request.sessionID)
       return exclusive(entry, async () => {
         clearTimeout(entry.idle)
+        entry.idle = undefined
+        if (closed) throw new Error("Antigravity Agent stopped")
         const active = new AbortController()
         entry.active = active
         entry.agent = request.agent
@@ -384,15 +424,45 @@ export function make(deps: Dependencies) {
     // Antigravity names a conversation on its own during the first turn.
     title(sessionID: string, timeout: number) {
       const entry = entryFor(sessionID)
-      if (entry.title) return Promise.resolve(entry.title)
-      return new Promise<string | undefined>((resolve) => {
-        const timer = setTimeout(() => resolve(undefined), timeout)
-        entry.titled = (title) => {
-          clearTimeout(timer)
-          resolve(title)
-        }
+      if (!entry.live && !entry.queued) arm(entry, timeout + 1000)
+      return entry.titles.get(timeout)
+    },
+    status(sessionID: string) {
+      const list = [...entries.values(), ...temporary]
+      return {
+        ...host.stats(),
+        rebuilds,
+        debug,
+        retained: list.length,
+        active: list.filter((e) => e.active || e.live?.session.running).length,
+        metrics: entries.get(sessionID)?.metrics,
+      }
+    },
+    toggleDebug() {
+      debug = !debug
+      return debug
+    },
+    async check() {
+      await host.get()
+      await toolServer.check()
+    },
+    async clean(sessionID: string, expected: string) {
+      const entry = entryFor(sessionID)
+      if (entry.queued || entry.live?.waiting) throw new Error("Wait for this session to finish first.")
+      return exclusive(entry, async () => {
+        const record = await sourceRecord(sessionID)
+        const executable = deps.cli.which()
+        if (!executable || record?.agySessionID !== expected || !/^[a-zA-Z0-9][\w-]+$/.test(expected))
+          throw new Error("Conversation changed. Check /antigravity-conversations again.")
+        await stop(entry)
+        await deps.cli.run(executable, ["conversations", "clean", "--yes", expected])
+        entry.record = undefined
+        await records.remove(sessionID)
+      }).finally(() => {
+        if (!entry.queued) arm(entry, 0)
       })
     },
+    record: sourceRecord,
     async close() {
       closed = true
       await Promise.all([...entries.values(), ...temporary].map(closeEntry))

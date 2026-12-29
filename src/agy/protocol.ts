@@ -52,7 +52,10 @@ export type Update =
       readonly _meta?: { readonly antigravity?: { readonly turnUsage?: TurnUsage } }
     }
   | { readonly sessionUpdate: "session_info_update"; readonly title?: string }
-  | { readonly sessionUpdate: "plan"; readonly entries?: readonly { readonly content: string; readonly status: string }[] }
+  | {
+      readonly sessionUpdate: "plan"
+      readonly entries?: readonly { readonly content: string; readonly status: string }[]
+    }
 
 export interface ConfigOption {
   readonly id: string

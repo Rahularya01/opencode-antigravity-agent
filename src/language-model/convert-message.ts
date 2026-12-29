@@ -72,7 +72,8 @@ function withinLimits(blocks: ContentBlock[]) {
             : undefined
       if (data === undefined) return block
       const size = Buffer.byteLength(data, "base64")
-      if (total + size > MAX_TOTAL) return text("[An attachment was left out: the prompt is over Antigravity's 30 MiB limit.]")
+      if (total + size > MAX_TOTAL)
+        return text("[An attachment was left out: the prompt is over Antigravity's 30 MiB limit.]")
       total += size
       return block
     })

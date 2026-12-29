@@ -21,7 +21,19 @@ const tool = {
   inputSchema: { type: "object" as const, properties: { q: { type: "string" as const } } },
 }
 
-function setup(input: { parkMs?: number; hostIdleMs?: number; permission?: Permission; storage?: Map<string, any>; env?: Record<string, string> } = {}) {
+function setup(
+  input: {
+    parkMs?: number
+    account?: () => string
+    hostIdleMs?: number
+    idleMs?: number
+    inactivityMs?: number
+    permissionDelay?: number
+    permission?: Permission
+    storage?: Map<string, any>
+    env?: Record<string, string>
+  } = {},
+) {
   const folder = mkdtempSync(join(tmpdir(), "agy-agent-"))
   const log = join(folder, "log.jsonl")
   const env = { ...process.env, FIXTURE_LOG: log, ...input.env }
@@ -29,11 +41,15 @@ function setup(input: { parkMs?: number; hostIdleMs?: number; permission?: Permi
   const asked: unknown[] = []
   const sessions: Sessions = make({
     version: "0",
+    account: input.account,
     directory: folder,
     parkMs: input.parkMs,
     hostIdleMs: input.hostIdleMs,
+    idleMs: input.idleMs,
+    inactivityMs: input.inactivityMs,
     context: () => {},
     permission: async (request) => {
+      if (input.permissionDelay) await Bun.sleep(input.permissionDelay)
       asked.push(request.tool.name)
       return input.permission ?? "allow"
     },
@@ -55,7 +71,10 @@ function setup(input: { parkMs?: number; hostIdleMs?: number; permission?: Permi
   })
   const calls = () =>
     existsSync(log)
-      ? readFileSync(log, "utf8").trim().split("\n").map((line) => JSON.parse(line) as { method: string; params: any })
+      ? readFileSync(log, "utf8")
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line) as { method: string; params: any })
       : []
   return {
     sessions,
@@ -63,8 +82,12 @@ function setup(input: { parkMs?: number; hostIdleMs?: number; permission?: Permi
     storage,
     asked,
     processes: () => calls().filter((call) => call.method === "start").length,
-    methods: () => calls().map((call) => call.method).filter((method) => /new|resume|fork|prompt|cancel|clean/.test(method)),
-    prompts: () => calls().flatMap((call) => (call.method === "session/prompt" ? [JSON.stringify(call.params.prompt)] : [])),
+    methods: () =>
+      calls()
+        .map((call) => call.method)
+        .filter((method) => /new|resume|fork|prompt|cancel|clean/.test(method)),
+    prompts: () =>
+      calls().flatMap((call) => (call.method === "session/prompt" ? [JSON.stringify(call.params.prompt)] : [])),
     calls,
     async run(prompt: LanguageModelV3Prompt, request: Partial<Request> = {}, signal = new AbortController().signal) {
       const parts: LanguageModelV3StreamPart[] = []
@@ -230,9 +253,9 @@ test("resumes after a restart, and rebuilds when Antigravity lost the conversati
   expect(moved.methods()[0]).toBe("session/new")
 
   const lost = setup({ storage, env: { FIXTURE_LOST: "1" } })
-  storage.set("sessions/ses_1", { ...saved, directory: moved.storage.get("sessions/ses_1").directory })
+  storage.set("sessions/ses_1", { ...saved, directory: lost.directory })
   await lost.run(prompt)
-  expect(lost.methods()).toEqual(["session/new", "session/prompt"])
+  expect(lost.methods()).toEqual(["session/resume", "session/new", "session/prompt"])
   expect(lost.prompts()[0]).toContain("Echo: one")
 })
 
@@ -313,6 +336,59 @@ test("warming starts the process that the first message uses", async () => {
   expect(t.methods()).toEqual(["session/resume", "session/new", "session/prompt"])
 })
 
+test("inactivity cancels only the stuck turn and never retries it", async () => {
+  const t = setup({ inactivityMs: 100 })
+  await expect(t.run([user("wait")])).rejects.toThrow("stopped responding")
+  expect(t.methods()).toEqual(["session/new", "session/prompt", "session/cancel"])
+  expect(text(await t.run([user("next")]))).toBe("Echo: next")
+})
+
+test("permission and parked tool waits are excluded from inactivity", async () => {
+  const t = setup({ inactivityMs: 100, permissionDelay: 180 })
+  expect(text(await t.run([user("native")]))).toBe("allow")
+  const tool = await t.run([user("call x")])
+  await Bun.sleep(180)
+  expect(text(await t.run([user("call x"), ...ran(tool, "ok")]))).toBe("Result: ok")
+})
+
+test("idle entries release memory and restore their saved history", async () => {
+  const t = setup({ idleMs: 40 })
+  await t.run([user("one")])
+  await Bun.sleep(200)
+  expect(t.sessions.status("ses_1").retained).toBe(0)
+  await t.run([user("one"), assistant("Echo: one"), user("two")])
+  expect(t.methods()).toContain("session/resume")
+  expect(t.prompts()[1]).not.toContain("Echo: one")
+})
+
+test("new process handles new work while an older turn drains", async () => {
+  const t = setup()
+  const first = await t.run([user("call x")])
+  await t.sessions.recycle()
+  await t.run([user("next")], { sessionID: "ses_2" })
+  expect(t.processes()).toBe(2)
+  expect(t.sessions.status("ses_2").draining).toBe(1)
+  expect(text(await t.run([user("call x"), ...ran(first, "A")]))).toBe("Result: A")
+  expect(t.sessions.status("ses_2").draining).toBe(0)
+})
+
+test("a different account cannot resume or delete the previous conversation", async () => {
+  let account = "one"
+  const t = setup({ account: () => account })
+  await t.run([user("one")])
+  const old = await t.sessions.record("ses_1")
+  account = "two"
+  await t.sessions.recycle()
+  await expect(t.sessions.clean("ses_1", old!.agySessionID)).rejects.toThrow("changed")
+  await t.run([user("one"), assistant("Echo: one"), user("two")])
+  expect(t.methods()).toEqual(["session/new", "session/prompt", "session/new", "session/prompt"])
+  const record = await t.sessions.record("ses_1")
+  expect(record?.account).toBe("two")
+  await t.sessions.clean("ses_1", record!.agySessionID)
+  expect(t.methods().at(-1)).toBe("clean")
+  expect(await t.sessions.record("ses_1")).toBeUndefined()
+})
+
 test("replacing the process waits for running turns and keeps conversations", async () => {
   const t = setup()
   const first = await t.run([user("call x")])
@@ -341,7 +417,9 @@ test("a side call runs in a copy that is deleted afterwards", async () => {
   const t = setup()
   await t.run([user("one")])
   const history = [user("one"), assistant("Echo: one")]
-  expect(text(await t.run([...history, user("summarize")], { sessionID: undefined, sourceID: "ses_1" }))).toBe("Echo: summarize")
+  expect(text(await t.run([...history, user("summarize")], { sessionID: undefined, sourceID: "ses_1" }))).toBe(
+    "Echo: summarize",
+  )
   while (!t.methods().includes("clean")) await Bun.sleep(10)
   expect(t.methods()).toEqual(["session/new", "session/prompt", "session/fork", "session/prompt", "clean"])
   // The chat's own conversation is untouched.
