@@ -10,6 +10,7 @@ import {
   TOKEN_HEADER,
   type ImageRequest,
 } from "../src/image/bridge"
+import { applyDefaultModel } from "../src/image/picker"
 import { make as makeRunner } from "../src/image/runner"
 import { make as makeSessions } from "../src/sessions"
 
@@ -25,6 +26,20 @@ const WEBP = Buffer.from([
 const cleanups: Array<() => Promise<void> | void> = []
 afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup()
+})
+
+test("applyDefaultModel injects selected image model only when caller omitted model", () => {
+  expect(applyDefaultModel({ prompt: "cat" }, "antigravity-image/nano-banana")).toEqual({
+    prompt: "cat",
+    model: "antigravity-image/nano-banana",
+  })
+  expect(
+    applyDefaultModel({ prompt: "cat", model: "chatgpt/gpt-image-auto" }, "antigravity-image/nano-banana"),
+  ).toEqual({
+    prompt: "cat",
+    model: "chatgpt/gpt-image-auto",
+  })
+  expect(applyDefaultModel({ prompt: "cat" }, null)).toEqual({ prompt: "cat" })
 })
 
 test("sniff detects PNG, JPEG and WebP magic bytes", () => {

@@ -1,5 +1,9 @@
 # Changes
 
+## 0.7.0
+
+- Add `/image-model` and `Ctrl+P` → **Image model: select** to switch between any active OpenCode image generation model (Nano Banana, ChatGPT, OpenCode, xAI, etc.) via a searchable TUI dialog or interactive form in the Desktop App and Web UI.
+
 ## 0.6.4
 
 - Register Nano Banana under a dedicated `antigravity-image` provider (`antigravity-image/nano-banana`) with no `external` integration connection, preventing OpenCode from overwriting its loopback `apiKey` setting when Antigravity Agent is connected via `/connect`.

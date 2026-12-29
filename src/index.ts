@@ -6,6 +6,7 @@ import type { ToolCall } from "./agy/protocol"
 import type { Permission } from "./agy/session"
 import * as Current from "./current"
 import { AntigravityImageError, start as startImageBridge, type ImageBackend } from "./image/bridge"
+import * as ImagePicker from "./image/picker"
 import { make as makeImageRunner } from "./image/runner"
 import * as Instructions from "./instructions"
 import { AGENT_HEADER, FORK_HEADER, KIND_HEADER, make as makeModel } from "./language-model/model"
@@ -107,6 +108,7 @@ export function make(fake?: Cli): Plugin.Plugin {
         if (options.warmup === "always" || (typeof used === "number" && Date.now() - used < RECENT_MS)) warm()
         await Instructions.register(ctx, ID)
         const commands = await UsageCommand.register(ctx, cli, sessions, catalog, options, lifetime.signal)
+        const imagePicker = await ImagePicker.register(ctx)
 
         await ctx.aisdk.hook(
           "sdk",
@@ -181,13 +183,24 @@ export function make(fake?: Cli): Plugin.Plugin {
           })
           for await (const event of events) {
             if (event.type === "form.replied" || event.type === "form.cancelled") {
-              void commands
+              const submitted = event.type === "form.replied"
+              const answer = submitted ? event.data.answer : undefined
+              void imagePicker
                 .settle(
                   event.data.id,
                   event.data.sessionID,
-                  event.type === "form.replied" && event.data.answer.action === "delete",
+                  typeof answer?.model === "string" ? answer.model : undefined,
+                  submitted,
                 )
-                .catch(() => console.warn("Antigravity conversation cleanup failed."))
+                .then((handled) => {
+                  if (!handled)
+                    return commands.settle(
+                      event.data.id,
+                      event.data.sessionID,
+                      submitted && answer?.action === "delete",
+                    )
+                })
+                .catch(() => console.warn("Antigravity form handling failed."))
             } else if (event.type === "session.deleted")
               await sessions
                 .remove(event.data.sessionID)

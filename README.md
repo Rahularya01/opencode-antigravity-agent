@@ -41,6 +41,7 @@ Commands open local forms without calling a model. The terminal command palette 
 | `/antigravity-debug` | Toggle local timing logs for this project until plugin reload |
 | `/antigravity-conversations` | Show saved session links for this folder and account |
 | `/antigravity-clean` | Confirm permanent removal of this idle session's linked Antigravity copy. OpenCode keeps its chat. |
+| `/image-model` | Pick the default image generation model across all providers (searchable modal in TUI / `Ctrl+P`, interactive form in Desktop App & Web). |
 
 Timing logs contain model settings, counts and durations. They exclude prompts, account identifiers, tool arguments and results.
 First token includes reasoning. Tool wait includes the time OpenCode spends waiting for a person. Usage warnings appear

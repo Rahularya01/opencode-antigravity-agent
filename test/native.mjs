@@ -119,6 +119,29 @@ async function reload() {
       imageModels.data.some((m) => m.providerID === "antigravity-image" && m.id === "nano-banana"),
       "Nano Banana is registered as an OpenCode image model",
     )
+    const rpcGet = await client.rpc.call({
+      rpcID: "antigravity.image-model",
+      method: "get",
+      location: { directory: project },
+      input: {},
+    })
+    assert(
+      rpcGet.output.models.some((m) => m.id === "antigravity-image/nano-banana"),
+      JSON.stringify(rpcGet),
+    )
+    const rpcSet = await client.rpc.call({
+      rpcID: "antigravity.image-model",
+      method: "set",
+      location: { directory: project },
+      input: { model: "antigravity-image/nano-banana" },
+    })
+    assert.equal(rpcSet.output.selected, "antigravity-image/nano-banana", JSON.stringify(rpcSet))
+    await client.rpc.call({
+      rpcID: "antigravity.image-model",
+      method: "set",
+      location: { directory: project },
+      input: { model: null },
+    })
     // Adding or removing a plugin restarts every plugin after it.
     const settings = JSON.parse(readFileSync(config, "utf8"))
     const other = join(home, "other")
