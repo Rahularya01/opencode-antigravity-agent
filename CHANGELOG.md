@@ -1,5 +1,9 @@
 # Changes
 
+## 0.6.3
+
+- Pass a placeholder string `apiKey` on `antigravity-agent/nano-banana` so OpenCode's `openai-compatible/images` loader never fails with `Missing auth credential: apiKey`.
+
 ## 0.6.2
 
 - Use `@opencode/ai/providers/openai-compatible/images` for `antigravity-agent/nano-banana` so OpenCode never looks up `OPENAI_API_KEY` for the local loopback adapter.
