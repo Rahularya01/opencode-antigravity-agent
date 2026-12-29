@@ -1,7 +1,8 @@
 // Runs the installed OpenCode with this plugin and a scripted `agy`. No account, model or user data is involved.
 //   node test/native.mjs [path to opencode]
 import assert from "node:assert/strict"
-import { spawnSync } from "node:child_process"
+import { OpenCode } from "@opencode/client/promise"
+import { spawn, spawnSync } from "node:child_process"
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -11,6 +12,7 @@ const root = fileURLToPath(new URL("../", import.meta.url))
 const home = realpathSync(mkdtempSync(join(tmpdir(), "oc-agy-test-")))
 const project = join(home, "project")
 const log = join(home, "log.jsonl")
+const config = join(project, "opencode.json")
 const agy = join(home, "agy")
 const env = { ...process.env, OPENCODE_AGY_PATH: agy, FIXTURE_LOG: log }
 for (const name of ["DATA", "CONFIG", "STATE", "CACHE"]) env[`XDG_${name}_HOME`] = join(home, name.toLowerCase())
@@ -31,6 +33,58 @@ function run(prompt, ...args) {
     tools: events.filter((event) => event.type === "tool_use").map((event) => event.part),
   }
 }
+// A change of the configured plugins makes a running OpenCode unload this one and load it again.
+async function reload() {
+  const server = spawn(process.argv[2] || "opencode", ["serve", "--port", "0"], { cwd: project, env, stdio: ["ignore", "pipe", "ignore"] })
+  try {
+    let output = ""
+    const [url, password] = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`OpenCode did not start: ${output}`)), 30_000)
+      server.stdout.on("data", (chunk) => {
+        output += chunk
+        const found = [/https?:\/\/[\d.\w]+:\d+/.exec(output)?.[0], /server password (\S+)/.exec(output)?.[1]]
+        if (!found[0] || !found[1]) return
+        clearTimeout(timer)
+        resolve(found)
+      })
+    })
+    const client = OpenCode.make({
+      baseUrl: url,
+      headers: { Authorization: "Basic " + Buffer.from(`opencode:${password}`).toString("base64") },
+    })
+    const model = { providerID: "antigravity-agent", id: "example", variant: "low" }
+    const { id: sessionID } = await client.session.create({ location: { directory: project }, model })
+    const ask = async (text) => {
+      await client.session.prompt({ sessionID, text })
+      await client.experimental.session.wait({ sessionID })
+      const reply = (await client.session.context({ sessionID })).filter((message) => message.type === "assistant").at(-1)
+      assert(!reply.error, JSON.stringify(reply.error))
+      return reply.content.filter((part) => part.type === "text").map((part) => part.text).join("")
+    }
+    assert((await ask("before")).includes("Echo:"))
+    // Adding or removing a plugin restarts every plugin after it.
+    const settings = JSON.parse(readFileSync(config, "utf8"))
+    const other = join(home, "other")
+    mkdirSync(other)
+    writeFileSync(join(other, "package.json"), '{ "name": "other", "type": "module", "main": "index.js", "exports": "./index.js" }')
+    writeFileSync(join(other, "index.js"), 'export default { id: "other", setup() {} }\n')
+    writeFileSync(config, JSON.stringify({ ...settings, plugins: [other, ...settings.plugins] }))
+    await new Promise((resolve) => setTimeout(resolve, 2000))
+    const started = calls("start").length
+    assert((await ask("after")).includes("Echo:"), "a chat goes on after a reload")
+    // The tool itself changes the config, so the reload happens while the turn waits for its result.
+    const script = "const f='opencode.json',fs=require('fs'),c=JSON.parse(fs.readFileSync(f));c.plugins.shift();fs.writeFileSync(f,JSON.stringify(c))"
+    const command = `node -e "${script}" && sleep 3 && echo EDITED`
+    await ask(`opencode shell ${JSON.stringify({ command })}`)
+    const prompt = JSON.stringify(calls("session/prompt").at(-1).params.prompt)
+    assert(prompt.includes("EDITED"), "a result that arrives after a reload still reaches Antigravity")
+    return { started, ended: calls("start").length }
+  } finally {
+    const exited = new Promise((resolve) => server.once("exit", resolve))
+    server.kill()
+    await exited
+  }
+}
 const calls = (method) =>
   existsSync(log)
     ? readFileSync(log, "utf8").trim().split("\n").map((line) => JSON.parse(line)).filter((call) => call.method === method)
@@ -43,7 +97,7 @@ try {
   writeFileSync(join(project, "note.txt"), "NOTE_CONTENT")
   writeFileSync(join(project, "AGENTS.md"), "PROJECT_RULE")
   writeFileSync(
-    join(project, "opencode.json"),
+    config,
     JSON.stringify({
       plugins: [pathToFileURL(root).href],
       permissions: [{ action: "edit", resource: "secret.txt", effect: "deny" }],
@@ -75,7 +129,10 @@ try {
   assert(denied.text.includes("deny"), "an OpenCode deny rule covers Antigravity's own tools")
   assert.equal(denied.tools[0].tool, "patch")
   assert(run("native allowed.txt").text.includes("allow"))
-  console.log("Native OpenCode: tools, instructions, effort, resume, fork, attachments and permissions passed.")
+
+  const processes = await reload()
+  assert(processes.ended > processes.started, "the reload during a tool started a new process")
+  console.log("Native OpenCode: tools, instructions, effort, resume, fork, attachments, permissions and reloads passed.")
 } finally {
-  rmSync(home, { recursive: true, force: true })
+  rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
 }

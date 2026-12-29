@@ -22,6 +22,8 @@ permission requests.
 - [x] 14. Claude Agent parity: OpenCode runs its own tools, subagents, compaction, instructions, titles, steering.
 - [x] 15. Speed: one shared process per project, started ahead of the first message (0.4). This replaces the process per
   session of milestone 10.
+- [x] 16. Chats survive a plugin reload (0.4.1). OpenCode caches the model object of the unloaded plugin, so it looks up the
+  loaded one for each request.
 
 0.3 replaces some 0.2 rules on purpose. Subagents, compaction and OpenCode instructions used to be rejected and now work,
 as in Claude Agent. The boundary that stays: Antigravity's own prompt, loop and tools are not removed, credentials are not
@@ -50,7 +52,11 @@ command tools; resume; fork; Plan agent; interrupt and continue; title; compacti
 command; `/antigravity-usage`.
 
 Timings for 0.4 with Gemini 4 Neon Medium and a one-word reply: the first message of a new chat took 12.3 s before, and
-3.5 to 4.6 s in a second chat after. Later messages did not change (3 to 4 s), because that time is the model's.
+3.5 to 4.6 s in a second chat after. Later messages did not change (3 to 4 s), because that time is Antigravity's own.
+
+One task with three tool calls that depend on each other, low effort: Sonnet 5.5 took 11.5 s through this plugin, 12.0 s in
+`agy acp` alone with tools that answer at once, and 4.5 s through Claude Agent. So the plugin adds next to nothing, and
+the same model is slower through Antigravity.
 
 Not checked: Windows and Linux, image, audio and video input with a real model, and how cards look in the desktop app.
 Only Gemini Helium and Gemini 4 Neon were used.

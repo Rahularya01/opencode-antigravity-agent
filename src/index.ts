@@ -4,6 +4,7 @@ import packageJson from "../package.json" with { type: "json" }
 import { real, type Interface as Cli } from "./agy/cli"
 import type { ToolCall } from "./agy/protocol"
 import type { Permission } from "./agy/session"
+import * as Current from "./current"
 import * as Instructions from "./instructions"
 import { AGENT_HEADER, FORK_HEADER, KIND_HEADER, make as makeModel } from "./language-model/model"
 import * as AntigravityProvider from "./provider"
@@ -68,6 +69,8 @@ export const make = (fake?: Cli) =>
         }
         return sessions.run(request, signal)
       }
+      const project = JSON.stringify([ctx.location.directory, ctx.location.workspaceID])
+      const unload = Current.load(project, run)
       // The first real message reports any problem.
       const warm = () => void (cli.which() && sessions.warm().catch(() => {}))
       const used = await ctx.storage.get(usedKey)
@@ -81,7 +84,11 @@ export const make = (fake?: Cli) =>
           if (event.model.providerID !== ID) return
           event.sdk = {
             languageModel: (modelID: string) =>
-              makeModel(modelID, { provider: ID, run, mode: (agent) => modes[agent] ?? "default" }),
+              makeModel(modelID, {
+                provider: ID,
+                run: (request, signal) => Current.run(project, request, signal),
+                mode: (agent) => modes[agent] ?? "default",
+              }),
           }
         },
         scope,
@@ -158,7 +165,7 @@ export const make = (fake?: Cli) =>
 
       return async () => {
         lifetime.abort()
-        await sessions.close()
+        await unload(sessions.close)
       }
     },
   })
