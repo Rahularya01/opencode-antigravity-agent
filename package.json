@@ -5,7 +5,23 @@
     "type": "git",
     "url": "git+https://github.com/Rahularya01/opencode-antigravity-agent.git"
   },
+  "homepage": "https://github.com/Rahularya01/opencode-antigravity-agent#readme",
+  "bugs": {
+    "url": "https://github.com/Rahularya01/opencode-antigravity-agent/issues"
+  },
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "antigravity",
+    "agy",
+    "gemini",
+    "acp",
+    "ai-agent"
+  ],
   "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
   "description": "Antigravity Agent for OpenCode: runs the official Antigravity CLI the way Claude Agent runs Claude Code",
   "type": "module",
   "exports": {

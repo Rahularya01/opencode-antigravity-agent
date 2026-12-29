@@ -8,10 +8,10 @@ Built for OpenCode 2.6.7 and tested with `agy` 1.6.4 on macOS.
 ## Set up
 
 1. Install the [Antigravity CLI](https://antigravity.google/docs/cli/using/) and run `agy login`.
-2. Install the tagged release directly from GitHub:
+2. Install the plugin from npm:
 
    ```sh
-   opencode plugin add 'github:Rahularya01/opencode-antigravity-agent#v0.5.0'
+   opencode plugin add opencode-antigravity-agent
    ```
 
 3. Pick a model under **Antigravity Agent** and run `/antigravity-doctor`. Use `/reload` if needed.
