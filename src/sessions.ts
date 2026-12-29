@@ -141,7 +141,7 @@ export function make(deps: Dependencies) {
   }
 
   async function closeEntry(entry: Entry) {
-    entry.active?.abort(new Error("Antigravity Agent stopped"))
+    entry.active?.abort(new Error("OpenCode reloaded its plugins during this reply. Send a message to continue."))
     await exclusive(entry, () => stop(entry)).catch(warn)
     clearTimeout(entry.idle)
   }

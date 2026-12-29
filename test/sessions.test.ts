@@ -5,6 +5,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { Permission } from "../src/agy/session"
+import * as Current from "../src/current"
 import { make, type Request, type Sessions } from "../src/sessions"
 
 const fixture = join(import.meta.dir, "fixture.mjs")
@@ -58,6 +59,7 @@ function setup(input: { parkMs?: number; hostIdleMs?: number; permission?: Permi
       : []
   return {
     sessions,
+    directory: folder,
     storage,
     asked,
     processes: () => calls().filter((call) => call.method === "start").length,
@@ -232,6 +234,39 @@ test("resumes after a restart, and rebuilds when Antigravity lost the conversati
   await lost.run(prompt)
   expect(lost.methods()).toEqual(["session/new", "session/prompt"])
   expect(lost.prompts()[0]).toContain("Echo: one")
+})
+
+test("a tool result that arrives after a reload goes to the resumed conversation", async () => {
+  const storage = new Map<string, any>()
+  const old = setup({ storage })
+  const first = await old.run([user("call x")])
+  await old.sessions.close()
+  const next = setup({ storage })
+  const saved = storage.get("sessions/ses_1")
+  storage.set("sessions/ses_1", { ...saved, directory: next.directory })
+  const last = await next.run([user("call x"), ...ran(first, "EDITED")])
+  expect(finish(last).finishReason.unified).toBe("stop")
+  expect(next.methods()).toEqual(["session/resume", "session/prompt"])
+  expect(next.prompts()[0]).toContain("EDITED")
+})
+
+test("a cached model uses the plugin that is loaded now", async () => {
+  const signal = new AbortController().signal
+  const calls: string[] = []
+  const closed = Promise.withResolvers<void>()
+  const unload = Current.load("p", async () => void calls.push("old"))
+  await Current.run("p", {} as Request, signal)
+  void unload(() => closed.promise.then(() => void calls.push("closed")))
+  const waiting = Current.run("p", {} as Request, signal)
+  const stop = Current.load("p", async () => void calls.push("new"))
+  await Bun.sleep(20)
+  expect(calls).toEqual(["old"])
+  closed.resolve()
+  await waiting
+  expect(calls).toEqual(["old", "closed", "new"])
+  await stop(async () => {})
+  expect(Current.run("p", {} as Request, signal, 10)).rejects.toThrow("not loaded")
+  expect(Current.run("p", {} as Request, AbortSignal.abort(new Error("stopped")), 10)).rejects.toThrow()
 })
 
 test("a change of instructions resumes in the same process", async () => {

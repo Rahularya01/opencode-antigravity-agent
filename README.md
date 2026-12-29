@@ -52,7 +52,11 @@ The sessions of a project share one `agy acp` process, and each has its own Anti
 - **Compaction** runs in a copy of the conversation, which is then deleted.
 - **Speed.** Starting the process and signing in takes about four seconds. A project that used Antigravity in the last
   week does this when it opens, and any project does it when you pick an Antigravity model. After that, opening or
-  resuming a conversation takes milliseconds. The rest of the wait is the model, so a lighter model or lower effort helps.
+  resuming a conversation takes milliseconds. The rest of the wait is Antigravity itself: each model call takes
+  2 to 3 seconds, also without OpenCode, and a task needs one per round of tools. Gemini Hydrogen and Helium on low effort
+  were the quickest.
+- **Reloads.** OpenCode reloads this plugin when its files or the plugins before it in the config change. Chats go on
+  afterwards. Only a reply being written at that moment stops.
 - **Lifetime.** The process stops after an idle hour (it uses about 260 MB) and the next message starts it again.
 
 ### Differences from Claude Agent
