@@ -64,6 +64,7 @@ another one, set `OPENCODE_AGY_PATH` or the `executable` option.
         "quotaWarningPercent": 10,
         "modes": { "plan": "plan" },
         "efforts": { "build": "low" },
+        "imageGeneration": true,
         "debug": false
       }
     }
@@ -85,6 +86,13 @@ OpenCode's permission rules do not see those calls.
 - **Input types**: `agy models` only reports names and effort levels. To limit what OpenCode offers for a model,
   use `"inputs": { "example": ["text", "image"] }`. Text is always enabled. Other supported values are `audio`, `video`
   and `pdf`. Without an override the plugin offers all five transport formats; actual support depends on the model.
+- **Image generation**: Enabled by default (`"imageGeneration": true`). Registers `antigravity-agent/nano-banana` as an OpenCode image model backed by Antigravity's built-in `image-generator` subagent over the shared `agy acp` process. Set `"imageGeneration": false` to disable it. To make it your default image model in OpenCode:
+
+  ```json
+  { "experimental": { "image_generate": { "model": "antigravity-agent/nano-banana" } } }
+  ```
+
+  Limits: one image per request, one request at a time, up to 16 PNG/JPEG/WebP references (48 MiB total), no masked edits, and dimensions are passed as prompt guidance. Ephemeral conversations and their local brain folders are cleaned up after each request.
 - **Quota**: set `quotaWarningPercent` to `0` to disable low-quota highlighting. Unknown options are rejected.
 
 ## How it works

@@ -1,7 +1,14 @@
 #!/usr/bin/env node
 // A scripted stand-in for `agy`. The last text block of a prompt picks what it does, so no model or account is involved.
-import { appendFileSync } from "node:fs"
+import { appendFileSync, mkdirSync, writeFileSync } from "node:fs"
+import { homedir } from "node:os"
+import { join } from "node:path"
 import { createInterface } from "node:readline"
+
+const FAKE_PNG = Buffer.from([
+  0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+])
+const FAKE_JPEG = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0xff, 0xd9])
 
 const [command, ...rest] = process.argv.slice(2)
 const record = (entry) =>
@@ -85,7 +92,7 @@ function open(sessionId, server) {
     return result.content.map((part) => part.text ?? part.type).join("")
   }
 
-  async function run(text, signal) {
+  async function run(text, prompt, signal) {
     const [verb, ...words] = text.split("\n")[0].split(" ")
     if (verb === "quota") throw new Error("RESOURCE_EXHAUSTED: quota exceeded")
     if (verb === "wait") {
@@ -98,6 +105,45 @@ function open(sessionId, server) {
     if (verb === "twice") {
       const first = await call("lookup", { q: "1" }, signal)
       return say(`Results: ${first} ${await call("lookup", { q: "2" }, signal)}`)
+    }
+    if (verb === "image-ok" || verb === "image-edit" || verb === "image-503") {
+      const brainRoot = process.env.FIXTURE_BRAIN_ROOT || join(homedir(), ".gemini", "antigravity-cli", "brain")
+      const brainDir = join(brainRoot, sessionId)
+      const uploadedDir = join(brainDir, ".user_uploaded")
+      mkdirSync(uploadedDir, { recursive: true })
+      const images = prompt.filter((block) => block.type === "image")
+      for (let i = 0; i < images.length; i++)
+        writeFileSync(join(uploadedDir, `uploaded_${i}.jpg`), Buffer.from(images[i].data, "base64"))
+      const subagentCall = {
+        toolCallId: `img-${++serial}`,
+        name: "invoke_subagent",
+        kind: "other",
+        title: "Run invoke_subagent",
+        rawInput: { TypeName: "image-generator", Role: "Image Generator", Prompt: text },
+      }
+      const allowed = await ask(subagentCall)
+      if (allowed.optionId !== "allow") return say("Image generator was denied.")
+      if (verb === "image-ok") {
+        // Also test that a disallowed tool is rejected by the image runner.
+        const shellCall = {
+          toolCallId: `sh-${++serial}`,
+          name: "run_command",
+          kind: "execute",
+          title: "Run shell",
+          rawInput: { CommandLine: "echo nope" },
+        }
+        const shellOutcome = await ask(shellCall)
+        record({ method: "image-shell-outcome", params: shellOutcome })
+        const out = join(brainDir, "generated.png")
+        writeFileSync(out, FAKE_PNG)
+        return say(out)
+      }
+      if (verb === "image-edit") {
+        const out = join(brainDir, "edited.jpg")
+        writeFileSync(out, FAKE_JPEG)
+        return say(out)
+      }
+      return say("Image editing failed (`HTTP 503 UNAVAILABLE: No capacity available for model gemini-nano-banana-3`).")
     }
     if (verb === "native") {
       const tool = {
@@ -127,7 +173,7 @@ function open(sessionId, server) {
     }
     const controller = new AbortController()
     const text = prompt.findLast((block) => block.type === "text").text
-    const done = run(text, controller.signal).then(
+    const done = run(text, prompt, controller.signal).then(
       () => {
         update({ sessionUpdate: "session_info_update", title: "Fixture title" })
         update({

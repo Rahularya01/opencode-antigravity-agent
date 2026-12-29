@@ -14,12 +14,15 @@ test("credential errors never echo raw CLI details", () => {
 
 test("options validate mode, effort, capability and idle bounds", () => {
   expect(config({}).modes.plan).toBe("plan")
+  expect(config({}).imageGeneration).toBe(true)
+  expect(config({ imageGeneration: false }).imageGeneration).toBe(false)
   expect(config({ promptInactivityMinutes: 0 }).inactivityMs).toBe(0)
   expect(config({ inputs: { fast: ["image"] } }).inputs.fast).toEqual(["text", "image"])
   for (const bad of [
     { wrong: 1 },
     { modes: { x: "no" } },
     { efforts: { plan: "fast" } },
+    { imageGeneration: "yes" },
     { processIdleMinutes: -1 },
     { sessionIdleMinutes: Infinity },
     { inputs: { x: ["music"] } },

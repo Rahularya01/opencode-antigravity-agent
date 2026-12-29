@@ -6,6 +6,7 @@ const keys = new Set([
   "efforts",
   "aliases",
   "debug",
+  "imageGeneration",
   "warmup",
   "sessionIdleMinutes",
   "processIdleMinutes",
@@ -57,6 +58,7 @@ export function config(options: Record<string, unknown>) {
   if (executable !== undefined && (typeof executable !== "string" || !executable.trim() || executable.includes("\0")))
     invalid("executable")
   if (options.debug !== undefined && typeof options.debug !== "boolean") invalid("debug")
+  if (options.imageGeneration !== undefined && typeof options.imageGeneration !== "boolean") invalid("imageGeneration")
   const mode = strings("modes", modes)
   mode.plan ??= "plan"
   return {
@@ -67,6 +69,7 @@ export function config(options: Record<string, unknown>) {
     aliases: strings("aliases"),
     inputs,
     debug: options.debug === true,
+    imageGeneration: options.imageGeneration !== false,
     quotaWarningPercent: number("quotaWarningPercent", 10, 100),
     hostIdleMs: number("processIdleMinutes", 60, 1440, 0.1) * 60_000,
     idleMs: number("sessionIdleMinutes", 30, 1440, 0.1) * 60_000,

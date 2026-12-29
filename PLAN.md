@@ -24,6 +24,8 @@ permission requests.
   session of milestone 10.
 - [x] 16. Chats survive a plugin reload (0.4.1). OpenCode caches the model object of the unloaded plugin, so it looks up the
   loaded one for each request.
+- [x] 17. Image generation via `antigravity-agent/nano-banana`: local authenticated loopback OpenAI Images adapter backed by
+  ephemeral ACP sessions on the shared warm host invoking Antigravity's `image-generator` subagent.
 
 0.3 replaces some 0.2 rules on purpose. Subagents, compaction and OpenCode instructions used to be rejected and now work,
 as in Claude Agent. The boundary that stays: Antigravity's own prompt, loop and tools are not removed, credentials are not

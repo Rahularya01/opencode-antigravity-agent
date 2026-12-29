@@ -472,5 +472,6 @@ export function make(deps: Dependencies) {
     },
     warm: () => host.warm(),
     recycle: () => host.recycle(),
+    host,
   }
 }

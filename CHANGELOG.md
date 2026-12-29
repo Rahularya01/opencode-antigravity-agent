@@ -1,5 +1,11 @@
 # Changes
 
+## 0.6.0
+
+- Add image generation and editing via `antigravity-agent/nano-banana`, backed by Antigravity's built-in `image-generator` subagent over the shared `agy acp` process.
+- Serve an authenticated loopback OpenAI Images adapter (`/v1/images/generations` and `/v1/images/edits`) with magic-byte PNG/JPEG/WebP sniffing, up to 16 reference images, single-flight execution, and automatic cleanup of ephemeral conversations and brain folders.
+- Add the `imageGeneration` plugin option (enabled by default) and list Nano Banana in `/antigravity-models`.
+
 ## 0.5.0
 
 - Use the OpenCode SDK for type checking only. Import runtime model and provider helpers from `@opencode/schema`.

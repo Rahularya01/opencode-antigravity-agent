@@ -207,6 +207,7 @@ export async function start(options: Options) {
     id,
     // False when Antigravity could not restore the conversation and started an empty one.
     restored: opened.restored,
+    options: () => config,
     get ended() {
       return ended || rpc.closed !== undefined || (backend.retired && (!turn || turn.finished))
     },

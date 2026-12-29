@@ -113,6 +113,11 @@ async function reload() {
     assert.equal(calls("clean").length, 1, "confirmation deletes only the scripted CLI copy")
     assert.equal(calls("clean")[0].params.length, 3)
     await ask("after cleanup")
+    const imageModels = await client.model.list({ location: { directory: project }, types: ["image"] })
+    assert(
+      imageModels.data.some((m) => m.providerID === "antigravity-agent" && m.id === "nano-banana"),
+      "Nano Banana is registered as an OpenCode image model",
+    )
     // Adding or removing a plugin restarts every plugin after it.
     const settings = JSON.parse(readFileSync(config, "utf8"))
     const other = join(home, "other")
@@ -148,6 +153,61 @@ const calls = (method) =>
         .map((line) => JSON.parse(line))
         .filter((call) => call.method === method)
     : []
+
+async function imageGeneration() {
+  const globalDir = join(home, "config", "opencode")
+  mkdirSync(globalDir, { recursive: true })
+  writeFileSync(
+    join(globalDir, "opencode.json"),
+    JSON.stringify({ plugins: [pathToFileURL(process.env.TEST_INSTALLED_PLUGIN || root).href] }),
+  )
+  const server = spawn(process.argv[2] || "opencode", ["serve", "--port", "0"], {
+    cwd: project,
+    env,
+    stdio: ["ignore", "pipe", "ignore"],
+  })
+  try {
+    let output = ""
+    const [url, password] = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`OpenCode did not start: ${output}`)), 30_000)
+      server.stdout.on("data", (chunk) => {
+        output += chunk
+        const found = [/https?:\/\/[\d.\w]+:\d+/.exec(output)?.[0], /server password (\S+)/.exec(output)?.[1]]
+        if (!found[0] || !found[1]) return
+        clearTimeout(timer)
+        resolve(found)
+      })
+    })
+    const client = OpenCode.make({
+      baseUrl: url,
+      headers: { Authorization: "Basic " + Buffer.from(`opencode:${password}`).toString("base64") },
+    })
+    await client.location.get({ location: { directory: globalDir } })
+    for (let i = 0; i < 40; i++) {
+      const list = await client.model.list({ location: { directory: globalDir }, types: ["image"] })
+      if (list.data.some((m) => m.providerID === "antigravity-agent" && m.id === "nano-banana")) break
+      await new Promise((resolve) => setTimeout(resolve, 100))
+    }
+    const generated = await client.experimental.generate.image({
+      model: { providerID: "antigravity-agent", id: "nano-banana" },
+      prompt: "image-ok",
+      aspect: "1:1",
+    })
+    assert.equal(generated.images.length, 1, "Nano Banana generates one image through OpenCode")
+    assert.equal(generated.images[0].mime, "image/png")
+    const edited = await client.experimental.generate.image({
+      model: { providerID: "antigravity-agent", id: "nano-banana" },
+      prompt: "image-edit",
+      images: [{ data: generated.images[0].data, mime: generated.images[0].mime }],
+    })
+    assert.equal(edited.images.length, 1, "Nano Banana edits a reference image through OpenCode")
+    assert.equal(edited.images[0].mime, "image/jpeg")
+  } finally {
+    const exited = new Promise((resolve) => server.once("exit", resolve))
+    server.kill()
+    await exited
+  }
+}
 
 try {
   mkdirSync(project)
@@ -199,8 +259,9 @@ try {
 
   const processes = await reload()
   assert(processes.ended > processes.started, "the reload during a tool started a new process")
+  await imageGeneration()
   console.log(
-    "Native OpenCode: tools, instructions, effort, resume, fork, attachments, permissions and reloads passed.",
+    "Native OpenCode: tools, instructions, effort, resume, fork, attachments, permissions, image generation and reloads passed.",
   )
 } finally {
   rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })

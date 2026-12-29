@@ -60,13 +60,15 @@ export async function register(
         },
       ],
     })
-  const list = () =>
-    catalog
+  const list = () => {
+    const items = catalog
       .status()
       .models.map(
         (m) => `${m.name} (${m.id}) · ${m.efforts.join(", ") || "default"} · context ${m.contextWindow ?? "unknown"}`,
       )
-      .join("\n")
+    if (items.length > 0 && options.imageGeneration) items.push("Nano Banana (nano-banana) · image generation")
+    return items.join("\n")
+  }
   await ctx.command.transform((editor) => {
     function add(name: string, title: string, read: (sessionID: string) => string | Promise<string>) {
       editor.add({
