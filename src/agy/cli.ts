@@ -71,14 +71,18 @@ function instance(configured: string | undefined, home: string): Interface {
 
 export const PROFILE = /^[a-zA-Z0-9_-]{1,64}$/
 
+export function profileCli(configured: string | undefined, profile: string) {
+  if (!PROFILE.test(profile)) throw new Error("Invalid Antigravity profile")
+  return instance(configured, profile === "default" ? homedir() : join(homedir(), ".agy-profiles", profile))
+}
+
 export function real(configured?: string): Interface {
   let current = instance(configured, homedir())
   return {
     which: current.which,
     snapshot: () => current,
     selectProfile(profile) {
-      if (!PROFILE.test(profile)) throw new Error("Invalid Antigravity profile")
-      current = instance(configured, profile === "default" ? homedir() : join(homedir(), ".agy-profiles", profile))
+      current = profileCli(configured, profile)
     },
     spawn: (...args) => current.spawn(...args),
     run: (...args) => current.run(...args),

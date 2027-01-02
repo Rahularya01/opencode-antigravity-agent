@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // A scripted stand-in for `agy`. The last text block of a prompt picks what it does, so no model or account is involved.
-import { appendFileSync, mkdirSync, writeFileSync } from "node:fs"
+import { appendFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
 import { createInterface } from "node:readline"
@@ -13,8 +13,26 @@ const FAKE_JPEG = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0
 const [command, ...rest] = process.argv.slice(2)
 const record = (entry) =>
   process.env.FIXTURE_LOG && appendFileSync(process.env.FIXTURE_LOG, JSON.stringify(entry) + "\n")
-if (command === "login") process.exit(process.env.FIXTURE_SIGNED_OUT ? 1 : 0)
+if (command === "login") {
+  if (rest.includes("--status")) {
+    if (existsSync(join(homedir(), "approved"))) console.log("Signed in as test@example.org")
+    process.exit(process.env.FIXTURE_SIGNED_OUT ? 1 : 0)
+  }
+  record({ method: "login", params: { home: homedir() } })
+  console.log("  https://accounts.google.com/example")
+  const until = Date.now() + 15000
+  while (!existsSync(join(homedir(), "approved"))) {
+    if (Date.now() > until || existsSync(join(homedir(), "failed"))) process.exit(1)
+    await new Promise((resolve) => setTimeout(resolve, 30))
+  }
+  process.exit(0)
+}
+if (command === "logout") {
+  record({ method: "logout", params: { home: homedir() } })
+  process.exit(0)
+}
 if (command === "models") {
+  if (existsSync(join(homedir(), "approved"))) console.log("extra\tExtra")
   console.log("Fetching available models...\nexample-low\tExample (Low)\nexample-high\tExample (High)")
   process.exit(0)
 }

@@ -7,14 +7,15 @@ Built for OpenCode 2.6.7 and tested with `agy` 1.6.4 on macOS.
 
 ## Set up
 
-1. Install the [Antigravity CLI](https://antigravity.google/docs/cli/using/) and run `agy login`.
+1. Install the [Antigravity CLI](https://antigravity.google/docs/cli/using/). On macOS and Windows, run `agy login`.
 2. Install the plugin from npm:
 
    ```sh
    opencode plugin add opencode-antigravity-agent
    ```
 
-3. Pick a model under **Antigravity Agent** and run `/antigravity-doctor`. Use `/reload` if needed.
+3. On Linux, sign in via `/connect` → **Antigravity Agent** or use your existing CLI login.
+4. Pick a model under **Antigravity Agent** and run `/antigravity-doctor`. Use `/reload` if needed.
    Effort levels are model variants.
 
 For local development, use a folder entry in `opencode.json` instead of the GitHub install:
@@ -28,23 +29,34 @@ The model list refreshes every hour and when you reconnect. After changing accou
 
 ### Multiple accounts (Linux)
 
-OpenCode can switch between pre-authenticated CLI profiles. The existing `agy login` is the `default` profile.
-For another account, choose a profile name (letters, numbers, `_` or `-`, up to 64 characters):
+1. In OpenCode, open `/connect` → **Antigravity Agent** → **Sign in with Google (new account)**.
+2. Choose your Google account in the browser on the computer running OpenCode. The CLI receives the callback
+   on localhost. Return to OpenCode after approval. Repeat for each additional account.
+3. Use `opencode auth switch antigravity-agent` to pick a saved account. OpenCode shows the email when
+   `agy login --status` provides one. Start a new chat if earlier messages must stay private.
+
+Each sign-in creates its own private home under `~/.agy-profiles/`. The CLI manages Google tokens;
+OpenCode saves a profile reference. The browser flow expires after five minutes. Starting another sign-in
+in the same project stops the previous attempt. `opencode auth logout` asks the CLI to sign out
+of the selected Google profile and keeps its conversation files.
+
+#### Existing accounts and remote machines
+
+Choose **Use an existing Antigravity CLI login** and enter `default` for your normal `agy login`, or enter
+an existing profile name. For a remote machine without a local browser, create a profile manually
+(letters, numbers, `_` or `-`, up to 64 characters):
 
 ```sh
 mkdir -p -m 700 "$HOME/.agy-profiles/work"
-HOME="$HOME/.agy-profiles/work" agy login
+HOME="$HOME/.agy-profiles/work" agy login --no-browser
 opencode auth login antigravity-agent --method agy-login --answer profile=work
 ```
 
-Repeat with another name, or use `/connect` → **Antigravity Agent** and enter the profile name.
-To include your usual login in the picker, connect `default` too. Use `opencode auth list` and
-`opencode auth switch antigravity-agent` to choose the active connection. OpenCode may assign numbered labels;
-`/antigravity-doctor` shows the active profile. One account is active at a time. Start a new chat to avoid
-sharing earlier messages with another account.
+Use `opencode auth list` to list connections. OpenCode may assign numbered labels to existing CLI logins;
+`/antigravity-doctor` shows the active profile. One account is active at a time.
 
 Only the CLI child processes use the profile's `HOME`, including for settings, conversations and generated images.
-OpenCode stores a reference. `opencode auth logout` removes the connection; it leaves the CLI login intact.
+For an existing CLI login, `opencode auth logout` removes the reference and leaves the CLI login intact.
 With no saved connection the plugin uses the normal CLI home. To sign out of `work` itself, run
 `HOME="$HOME/.agy-profiles/work" agy logout`. Other platforms retain the normal CLI login.
 

@@ -1,5 +1,11 @@
 # Changes
 
+## 0.9.0
+
+- On Linux, use `/connect` → **Antigravity Agent** → **Sign in with Google (new account)**. Each sign-in creates a private CLI profile. Complete approval in a browser on the same machine.
+- Switch saved accounts with `opencode auth switch antigravity-agent`. OpenCode shows the account email when available and refreshes the model list on switch.
+- Signing out of a new Google connection asks `agy` to log out of that profile. Existing CLI connections keep their previous behavior. Start a new chat to keep previous messages private.
+
 ## 0.8.0
 
 - On Linux, connect signed-in Antigravity CLI profiles through OpenCode's `/connect` and switch with `opencode auth switch antigravity-agent`. Each profile needs an initial `agy login`. One profile is active at a time.

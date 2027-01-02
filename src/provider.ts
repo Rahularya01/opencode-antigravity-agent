@@ -2,6 +2,7 @@ import type { Plugin } from "@opencode/plugin"
 import { Model } from "@opencode/schema/model"
 import { Provider } from "@opencode/schema/provider"
 import { parseModels, PROFILE, type CatalogModel, type Interface as Cli } from "./agy/cli"
+import { GOOGLE, login, logout } from "./agy/login"
 import { createHash } from "node:crypto"
 import type { Config } from "./config"
 
@@ -80,16 +81,30 @@ export async function register(
   let switching: Promise<void> | undefined
   const loaded = Promise.withResolvers<void>()
 
+  let pending: AbortController | undefined
   await ctx.integration.transform((editor) => {
     editor.update(ID, (integration) => {
       integration.name = NAME
     })
+    if (process.platform === "linux")
+      editor.method.update({
+        integrationID: ID,
+        method: { id: GOOGLE, type: "oauth", label: "Sign in with Google (new account)" },
+        authorize() {
+          pending?.abort()
+          pending = new AbortController()
+          return login(cli.which(), AbortSignal.any([signal, pending.signal]))
+        },
+        label: (credential) =>
+          typeof credential.metadata?.email === "string" ? credential.metadata.email : credential.access,
+        revoke: (credential) => logout(cli.which(), credential.metadata?.profile),
+      })
     editor.method.update({
       integrationID: ID,
       method: {
         id: "agy-login",
         type: "external",
-        label: "Antigravity CLI",
+        label: "Use an existing Antigravity CLI login",
         form:
           process.platform === "linux"
             ? [
@@ -181,8 +196,10 @@ export async function register(
     const connection = await ctx.integration.connection.active(ID)
     if (!connection) return "default"
     const credential = await ctx.integration.connection.resolve(connection)
-    if (credential?.type !== "external") throw new Error("Missing CLI connection")
-    const selected = credential.metadata?.profile ?? "default"
+    if (credential?.type !== "external" && !(credential?.type === "oauth" && credential.methodID === GOOGLE))
+      throw new Error("Missing CLI connection")
+    const selected =
+      credential.type === "oauth" ? credential.metadata?.profile : (credential.metadata?.profile ?? "default")
     if (selected === "default") return selected
     if (typeof selected !== "string" || process.platform !== "linux" || !PROFILE.test(selected))
       throw new Error("Unsupported CLI profile")

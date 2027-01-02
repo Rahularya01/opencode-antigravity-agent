@@ -23,7 +23,7 @@ const project = join(home, "project")
 const log = join(home, "log.jsonl")
 const config = join(project, "opencode.json")
 const agy = join(home, "agy")
-const env = { ...process.env, OPENCODE_AGY_PATH: agy, FIXTURE_LOG: log }
+const env = { ...process.env, HOME: home, OPENCODE_AGY_PATH: agy, FIXTURE_LOG: log }
 delete env.OPENAI_API_KEY
 for (const name of ["DATA", "CONFIG", "STATE", "CACHE"]) env[`XDG_${name}_HOME`] = join(home, name.toLowerCase())
 
@@ -177,6 +177,61 @@ const calls = (method) =>
         .filter((call) => call.method === method)
     : []
 
+async function signIn(client, directory) {
+  const target = { integrationID: "antigravity-agent", location: { directory } }
+  const oauth = client.integration.oauth
+  const begin = async () => {
+    const { data } = await oauth.connect({ ...target, methodID: "agy-google" })
+    assert.equal(data.mode, "auto")
+    assert.equal(data.url, "https://accounts.google.com/example")
+    const folder = calls("login").at(-1).params.home
+    assert(folder.startsWith(join(home, ".agy-profiles", "google-")))
+    return { folder, attempt: { ...target, attemptID: data.attemptID } }
+  }
+  const cancelled = await begin()
+  await oauth.cancel(cancelled.attempt)
+  const failed = await begin()
+  writeFileSync(join(failed.folder, "failed"), "")
+  const wait = async (attempt) => {
+    for (let i = 0; i < 100; i++) {
+      const { data } = await oauth.status(attempt)
+      if (data.status !== "pending") return data.status
+      await new Promise((resolve) => setTimeout(resolve, 50))
+    }
+    assert.fail("OAuth did not settle")
+  }
+  assert.equal(await wait(failed.attempt), "failed")
+  assert(!existsSync(failed.folder))
+  assert(!existsSync(cancelled.folder))
+  const success = await begin()
+  writeFileSync(join(success.folder, "approved"), "")
+  assert.equal(await wait(success.attempt), "complete")
+  const { data } = await client.integration.get(target)
+  assert.equal(data.connections.filter((item) => item.method === "oauth").length, 1)
+  const account = data.connections.find((item) => item.label === "test@example.org")
+  assert(account)
+  const extra = async () =>
+    (await client.model.list({ location: target.location })).data.some(
+      (model) => model.providerID === target.integrationID && model.id === "extra",
+    )
+  const checkCatalog = async (expected) => {
+    for (let i = 0; i < 60; i++) {
+      if ((await extra()) === expected) return
+      await new Promise((resolve) => setTimeout(resolve, 100))
+    }
+    assert.fail(`Expected signed-in model availability: ${expected}`)
+  }
+  await checkCatalog(true)
+  await client.credential.remove({ credentialID: account.id })
+  await checkCatalog(false)
+  assert.equal(calls("logout").at(-1)?.params.home, success.folder)
+  const next = await begin()
+  writeFileSync(join(next.folder, "approved"), "")
+  assert.equal(await wait(next.attempt), "complete")
+  await checkCatalog(true)
+  return next.folder
+}
+
 async function imageGeneration() {
   const globalDir = join(home, "config", "opencode")
   mkdirSync(globalDir, { recursive: true })
@@ -225,6 +280,7 @@ async function imageGeneration() {
     })
     assert.equal(edited.images.length, 1, "Nano Banana edits a reference image through OpenCode")
     assert.equal(edited.images[0].mime, "image/jpeg")
+    if (process.platform === "linux") return await signIn(client, globalDir)
   } finally {
     const exited = new Promise((resolve) => server.once("exit", resolve))
     server.kill()
@@ -282,9 +338,10 @@ try {
 
   const processes = await reload()
   assert(processes.ended > processes.started, "the reload during a tool started a new process")
-  await imageGeneration()
+  const signedIn = await imageGeneration()
   if (process.platform === "linux") {
-    env.HOME = home
+    assert(run("signed in").text.includes("Echo:"))
+    assert.equal(calls("start").at(-1).params.home, signedIn)
     const auth = (action, ...args) => {
       const result = spawnSync(
         process.argv[2] || "opencode",
