@@ -20,6 +20,9 @@ export interface Limit {
 
 // Everything that reaches outside OpenCode. Tests swap it for a fake `agy`.
 export interface Interface {
+  readonly selectProfile?: (profile: string) => void
+  readonly snapshot?: () => Interface
+  readonly home?: string
   readonly which: () => string | undefined
   readonly spawn: (executable: string, args: readonly string[], cwd: string) => ChildProcessWithoutNullStreams
   readonly run: (executable: string, args: readonly string[], signal?: AbortSignal) => Promise<string>
@@ -46,20 +49,41 @@ function find(configured?: string) {
   })
 }
 
-export const real = (configured?: string): Interface => ({
-  which: () => find(configured || process.env.OPENCODE_AGY_PATH),
-  spawn: (executable, args, cwd) => spawn(executable, args, { cwd, windowsHide: true, stdio: "pipe" }),
-  run: async (executable, args, signal) => {
-    const result = await promisify(execFile)(executable, args, {
-      signal,
-      windowsHide: true,
-      timeout: 30_000,
-      encoding: "utf8",
-      cwd: homedir(),
-    })
-    return result.stdout
-  },
-})
+function instance(configured: string | undefined, home: string): Interface {
+  const env = home === homedir() ? process.env : { ...process.env, HOME: home }
+  return {
+    home,
+    which: () => find(configured || process.env.OPENCODE_AGY_PATH),
+    spawn: (executable, args, cwd) => spawn(executable, args, { cwd, env, windowsHide: true, stdio: "pipe" }),
+    run: async (executable, args, signal) => {
+      const result = await promisify(execFile)(executable, args, {
+        signal,
+        windowsHide: true,
+        timeout: 30_000,
+        encoding: "utf8",
+        cwd: home,
+        env,
+      })
+      return result.stdout
+    },
+  }
+}
+
+export const PROFILE = /^[a-zA-Z0-9_-]{1,64}$/
+
+export function real(configured?: string): Interface {
+  let current = instance(configured, homedir())
+  return {
+    which: current.which,
+    snapshot: () => current,
+    selectProfile(profile) {
+      if (!PROFILE.test(profile)) throw new Error("Invalid Antigravity profile")
+      current = instance(configured, profile === "default" ? homedir() : join(homedir(), ".agy-profiles", profile))
+    },
+    spawn: (...args) => current.spawn(...args),
+    run: (...args) => current.run(...args),
+  }
+}
 
 const EFFORT = /-(none|low|medium|high|xhigh|max)$/
 

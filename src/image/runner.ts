@@ -134,7 +134,6 @@ function buildPrompt(request: ImageRequest): ContentBlock[] {
 
 export function make(deps: RunnerDependencies): ImageBackend {
   const timeoutMs = deps.timeoutMs ?? DEFAULT_TIMEOUT_MS
-  const brainRoot = deps.brainRoot ?? join(homedir(), ".gemini", "antigravity-cli", "brain")
 
   return async function generate(request: ImageRequest, signal: AbortSignal): Promise<Buffer> {
     try {
@@ -143,6 +142,8 @@ export function make(deps: RunnerDependencies): ImageBackend {
       throw new AntigravityImageError(error instanceof Error ? error.message : "Antigravity CLI is not ready.")
     }
 
+    const cli = deps.cli.snapshot?.() ?? deps.cli
+    const brainRoot = deps.brainRoot ?? join(cli.home ?? homedir(), ".gemini", "antigravity-cli", "brain")
     const deadline = AbortSignal.timeout(timeoutMs)
     const combined = AbortSignal.any([signal, deadline])
     combined.throwIfAborted()
@@ -188,8 +189,8 @@ export function make(deps: RunnerDependencies): ImageBackend {
     } finally {
       await session.stop().catch(() => {})
       if (SESSION_ID_RE.test(session.id)) {
-        const executable = deps.cli.which()
-        if (executable) await deps.cli.run(executable, ["conversations", "clean", "--yes", session.id]).catch(() => {})
+        const executable = cli.which()
+        if (executable) await cli.run(executable, ["conversations", "clean", "--yes", session.id]).catch(() => {})
         await rm(join(brainRoot, session.id), { recursive: true, force: true }).catch(() => {})
       }
     }

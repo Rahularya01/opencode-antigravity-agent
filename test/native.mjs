@@ -91,18 +91,17 @@ async function reload() {
     for (const [name, expected] of Object.entries({
       status: "Context 1000 / 200000",
       usage: "94%",
-      models: "quick",
       doctor: "local MCP ping passed",
       conversations: "Current",
       clean: "Permanently delete",
       debug: "enabled",
-      refresh: "Example",
       restart: "new process",
     })) {
       await client.session.command({ sessionID, name: `antigravity-${name}`, text: "" })
       const forms = await client.session.form.list({ sessionID })
       const form = forms.at(-1)
       assert(form?.fields[0].description.includes(expected), `${name}: ${JSON.stringify(forms)}`)
+      if (name === "doctor") assert(form.fields[0].description.includes("quick"))
       await client.session.form.cancel({ sessionID, formID: form.id })
     }
     assert.equal(calls("session/prompt").length, promptCount, "commands do not call a model")
@@ -284,6 +283,26 @@ try {
   const processes = await reload()
   assert(processes.ended > processes.started, "the reload during a tool started a new process")
   await imageGeneration()
+  if (process.platform === "linux") {
+    env.HOME = home
+    const auth = (action, ...args) => {
+      const result = spawnSync(
+        process.argv[2] || "opencode",
+        ["auth", "--standalone", action, "antigravity-agent", ...args],
+        { cwd: project, env, encoding: "utf8", timeout: 30000, stdio: ["ignore", "pipe", "pipe"] },
+      )
+      assert.equal(result.status, 0, result.stderr)
+    }
+    for (const profile of ["work", "personal"]) {
+      mkdirSync(join(home, ".agy-profiles", profile), { recursive: true })
+      auth("login", "--method", "agy-login", "--answer", `profile=${profile}`)
+      assert(run("profile test").text.includes("Echo:"))
+      assert.equal(calls("start").at(-1).params.home, join(home, ".agy-profiles", profile))
+    }
+    auth("switch", "Antigravity Agent")
+    assert(run("switch test").text.includes("Echo:"))
+    assert.equal(calls("start").at(-1).params.home, join(home, ".agy-profiles", "work"))
+  }
   console.log(
     "Native OpenCode: tools, instructions, effort, resume, fork, attachments, permissions, image generation and reloads passed.",
   )

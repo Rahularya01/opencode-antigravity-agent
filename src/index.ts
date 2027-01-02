@@ -103,7 +103,15 @@ export function make(fake?: Cli): Plugin.Plugin {
         const project = JSON.stringify([ctx.location.directory, ctx.location.workspaceID])
         const unload = Current.load(project, run)
         // The first real message reports any problem.
-        const warm = () => void (options.warmup !== "off" && cli.which() && sessions.warm().catch(() => {}))
+        const warm = () =>
+          void (
+            options.warmup !== "off" &&
+            cli.which() &&
+            catalog
+              .ready()
+              .then(sessions.warm)
+              .catch(() => {})
+          )
         const used = await ctx.storage.get(usedKey)
         if (options.warmup === "always" || (typeof used === "number" && Date.now() - used < RECENT_MS)) warm()
         await Instructions.register(ctx, ID)

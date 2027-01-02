@@ -27,7 +27,7 @@ if (command === "conversations") {
   process.exit(0)
 }
 if (command !== "acp") process.exit(1)
-record({ method: "start", params: {} })
+record({ method: "start", params: { home: homedir() } })
 
 const send = (message) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\n")
 const options = () => [

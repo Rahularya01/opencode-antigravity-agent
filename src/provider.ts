@@ -1,7 +1,7 @@
 import type { Plugin } from "@opencode/plugin"
 import { Model } from "@opencode/schema/model"
 import { Provider } from "@opencode/schema/provider"
-import { parseModels, type CatalogModel, type Interface as Cli } from "./agy/cli"
+import { parseModels, PROFILE, type CatalogModel, type Interface as Cli } from "./agy/cli"
 import { createHash } from "node:crypto"
 import type { Config } from "./config"
 
@@ -23,7 +23,7 @@ type Problem = { readonly message: string; readonly url?: string }
 
 export interface Catalog {
   readonly resolve: (id: string) => string
-  readonly status: () => { models: CatalogModel[]; problem?: string; refreshed?: number }
+  readonly status: () => { models: CatalogModel[]; profile: string; problem?: string; refreshed?: number }
   readonly account: () => string | undefined
   readonly ready: () => Promise<void>
   readonly switched: () => Promise<void>
@@ -46,6 +46,7 @@ export async function register(
   image?: ImageEndpoint,
 ): Promise<Catalog> {
   let account: string | undefined
+  let profile = "default"
   let initialized = false
   let change: (() => Promise<void>) | undefined
   let problem: string | undefined
@@ -83,7 +84,27 @@ export async function register(
     editor.update(ID, (integration) => {
       integration.name = NAME
     })
-    editor.method.update({ integrationID: ID, method: { id: "agy-login", type: "external", label: "Antigravity CLI" } })
+    editor.method.update({
+      integrationID: ID,
+      method: {
+        id: "agy-login",
+        type: "external",
+        label: "Antigravity CLI",
+        form:
+          process.platform === "linux"
+            ? [
+                {
+                  type: "string",
+                  key: "profile",
+                  title: "Antigravity CLI profile",
+                  description: "Use default for your normal login, or a signed-in profile under ~/.agy-profiles/.",
+                  default: "default",
+                  pattern: PROFILE.source,
+                },
+              ]
+            : undefined,
+      },
+    })
   })
   await ctx.provider.transform((editor) => {
     editor.add({
@@ -156,16 +177,39 @@ export async function register(
     })
   }
 
+  async function selectedProfile() {
+    const connection = await ctx.integration.connection.active(ID)
+    if (!connection) return "default"
+    const credential = await ctx.integration.connection.resolve(connection)
+    if (credential?.type !== "external") throw new Error("Missing CLI connection")
+    const selected = credential.metadata?.profile ?? "default"
+    if (selected === "default") return selected
+    if (typeof selected !== "string" || process.platform !== "linux" || !PROFILE.test(selected))
+      throw new Error("Unsupported CLI profile")
+    return selected
+  }
+
+  async function reset() {
+    initialized = false
+    account = undefined
+    models = []
+    refreshed = undefined
+    await change?.()
+    await ctx.provider.reload()
+  }
+
   async function check() {
+    const selected = await selectedProfile().catch(() => undefined)
+    if (!selected || selected !== profile) {
+      await reset()
+      if (!selected)
+        return report({ message: "Cannot resolve the Antigravity CLI profile. Check your OpenCode connection." })
+      cli.selectProfile?.(selected)
+      profile = selected
+    }
     const executable = cli.which()
     if (!executable) {
-      if (initialized) await change?.()
-      initialized = false
-      account = undefined
-      if (models.length) {
-        models = []
-        await ctx.provider.reload()
-      }
+      if (initialized || models.length) await reset()
       return report({
         message: "Antigravity CLI is not installed. Install it, then run `agy login`.",
         url: "https://antigravity.google/docs/cli",
@@ -176,15 +220,21 @@ export async function register(
       status = await cli.run(executable, ["login", "--status"], signal)
     } catch (error) {
       if (signal.aborted) return
-      if ((error as { code?: unknown })?.code !== 1) throw error
-      if (initialized) await change?.()
-      initialized = false
-      account = undefined
-      models = []
-      await ctx.provider.reload()
-      return report({ message: "Antigravity CLI is signed out. Run `agy login` in a terminal." })
+      if ((error as { code?: unknown })?.code !== 1 && profile === "default") throw error
+      if (initialized || models.length) await reset()
+      return report({
+        message:
+          profile === "default"
+            ? "Antigravity CLI is signed out. Run `agy login` in a terminal."
+            : `Check profile ${profile}. Run HOME="$HOME/.agy-profiles/${profile}" agy login in a terminal.`,
+      })
     }
-    const next = identity(status)
+    const next =
+      profile === "default"
+        ? identity(status)
+        : createHash("sha256")
+            .update(JSON.stringify([profile, identity(status)]))
+            .digest("hex")
     if (!initialized || next !== account) {
       const switched = initialized
       account = next
@@ -234,7 +284,7 @@ export async function register(
     resolve: (id) => (models.some((m) => m.id === id) ? id : (options.aliases[id] ?? id)),
     account: () => account,
     ready: async () => {
-      await switching
+      while (switching) await switching
       if (!initialized && problem) throw new Error(problem)
     },
     switched() {
@@ -250,7 +300,7 @@ export async function register(
     onChange(fn) {
       change = fn
     },
-    status: () => ({ models: available(), problem, refreshed }),
+    status: () => ({ models: available(), profile, problem, refreshed }),
     context(id, size) {
       const model = models.find((item) => item.id === id)
       if (!model || model.contextWindow === size) return

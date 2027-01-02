@@ -84,17 +84,13 @@ export async function register(
       const executable = cli.which()
       if (!executable) return "Check your Antigravity CLI installation and executable path."
       try {
+        await catalog.ready()
         return format(parseUsage(await cli.run(executable, ["usage"], signal)), options.quotaWarningPercent)
       } catch {
-        return "Could not read usage. Check `agy login --status` and `agy usage`."
+        return catalog.status().problem ?? "Could not read usage. Check /antigravity-doctor."
       }
     })
     add("status", "Session status", (id) => describe(sessions.status(id), catalog.status()))
-    add("models", "Available models", () => list() || catalog.status().problem || "No models found.")
-    add("refresh", "Refresh models", async () => {
-      await catalog.refresh()
-      return catalog.status().problem ?? list()
-    })
     add("debug", "Toggle diagnostics", () =>
       sessions.toggleDebug()
         ? "Local timing and tool counts enabled. Prompts and tool arguments are excluded."
@@ -112,7 +108,7 @@ export async function register(
       if (!cli.which()) return "CLI missing or not executable. Check OPENCODE_AGY_PATH and the executable option."
       await catalog.refresh()
       const state = catalog.status()
-      const checks = ["CLI executable found", state.problem ?? `Signed in · ${state.models.length} models`]
+      const checks = ["CLI executable found", state.problem ?? `Signed in · ${state.profile} · ${state.models.length} models`]
       try {
         await ctx.storage.get("models")
         checks.push("Plugin storage readable")
@@ -120,6 +116,7 @@ export async function register(
         checks.push("Plugin storage read failed")
       }
       if (!state.problem) {
+        checks.push(list())
         try {
           await sessions.check()
           checks.push("ACP initialized · local MCP ping passed")

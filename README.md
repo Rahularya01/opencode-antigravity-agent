@@ -26,17 +26,39 @@ For local development, use a folder entry in `opencode.json` instead of the GitH
 The model list refreshes every hour and when you reconnect. After changing accounts outside OpenCode, run
 `/antigravity-restart` before sending another message.
 
+### Multiple accounts (Linux)
+
+OpenCode can switch between pre-authenticated CLI profiles. The existing `agy login` is the `default` profile.
+For another account, choose a profile name (letters, numbers, `_` or `-`, up to 64 characters):
+
+```sh
+mkdir -p -m 700 "$HOME/.agy-profiles/work"
+HOME="$HOME/.agy-profiles/work" agy login
+opencode auth login antigravity-agent --method agy-login --answer profile=work
+```
+
+Repeat with another name, or use `/connect` → **Antigravity Agent** and enter the profile name.
+To include your usual login in the picker, connect `default` too. Use `opencode auth list` and
+`opencode auth switch antigravity-agent` to choose the active connection. OpenCode may assign numbered labels;
+`/antigravity-doctor` shows the active profile. One account is active at a time. Start a new chat to avoid
+sharing earlier messages with another account.
+
+Only the CLI child processes use the profile's `HOME`, including for settings, conversations and generated images.
+OpenCode stores a reference. `opencode auth logout` removes the connection; it leaves the CLI login intact.
+With no saved connection the plugin uses the normal CLI home. To sign out of `work` itself, run
+`HOME="$HOME/.agy-profiles/work" agy logout`. Other platforms retain the normal CLI login.
+
 ### Commands
 
-Commands open local forms without calling a model. The terminal command palette also offers status, usage, doctor and models.
+Use OpenCode's `/models` to choose a model. `/antigravity-doctor` replaces `/antigravity-refresh` and
+`/antigravity-models` for a fresh catalog with IDs, aliases, efforts and observed context limits.
+Commands open local forms without calling a model. The terminal command palette also offers status, usage and doctor.
 
 | Command | Result |
 | --- | --- |
 | `/antigravity-status` | Last catalog check, process counts, session recovery, context, first token and tool wait times |
 | `/antigravity-doctor` | Check the executable, sign-in, catalog, storage, ACP and the authenticated loopback MCP endpoint |
 | `/antigravity-usage` | Read quota and reset times, highlighting low percentages |
-| `/antigravity-models` | Show model IDs, aliases, efforts and observed context limits |
-| `/antigravity-refresh` | Recheck sign-in and models |
 | `/antigravity-restart` | Start a fresh CLI process while existing turns drain |
 | `/antigravity-debug` | Toggle local timing logs for this project until plugin reload |
 | `/antigravity-conversations` | Show saved session links for this folder and account |
@@ -83,7 +105,7 @@ OpenCode's permission rules do not see those calls.
   tool waits and pending permission decisions pause this timer. A long native CLI tool that reports no updates can time out.
 - **Effort**: `efforts` sets defaults by agent. A selected variant wins. Use a level listed for the chosen model.
 - **Aliases**: `"aliases": { "quick": "example" }` adds a picker entry for the model ID `example` when present.
-  Replace `example` with an ID from `/antigravity-models`. Real IDs take precedence.
+  Replace `example` with an ID from `/antigravity-doctor`. Real IDs take precedence.
 - **Input types**: `agy models` only reports names and effort levels. To limit what OpenCode offers for a model,
   use `"inputs": { "example": ["text", "image"] }`. Text is always enabled. Other supported values are `audio`, `video`
   and `pdf`. Without an override the plugin offers all five transport formats; actual support depends on the model.

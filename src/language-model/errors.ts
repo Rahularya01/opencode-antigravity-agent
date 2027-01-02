@@ -17,6 +17,6 @@ export function explain(error: unknown): Error {
   if (/not installed|could not start|CLI stopped|CLI input is closed/i.test(message))
     return new AgentError("connection", "Check your CLI installation and executable path with /antigravity-doctor.")
   if (/unauthenticated|unauthorized|log.?in|sign.?in|credential|\b401\b/i.test(message))
-    return new AgentError("authentication", "Run `agy login` in a terminal, then /antigravity-refresh.")
+    return new AgentError("authentication", "Check the selected CLI login with /antigravity-doctor.")
   return error instanceof Error ? error : new Error(message)
 }

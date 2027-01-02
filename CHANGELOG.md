@@ -1,5 +1,11 @@
 # Changes
 
+## 0.8.0
+
+- On Linux, connect signed-in Antigravity CLI profiles through OpenCode's `/connect` and switch with `opencode auth switch antigravity-agent`. Each profile needs an initial `agy login`. One profile is active at a time.
+- Refresh the model list on account changes and separate model caches and conversation links by profile. Start a new chat if earlier messages must stay private.
+- Removed `/antigravity-models` and `/antigravity-refresh`. Use `/models` to choose a model and `/antigravity-doctor` to refresh the catalog and check profile and model details.
+
 ## 0.7.0
 
 - Add `/image-model` and `Ctrl+P` → **Image model: select** to switch between any active OpenCode image generation model (Nano Banana, ChatGPT, OpenCode, xAI, etc.) via a searchable TUI dialog or interactive form in the Desktop App and Web UI.

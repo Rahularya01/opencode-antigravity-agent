@@ -7,7 +7,7 @@ export default {
     ctx.keymap.layer(() => ({
       mode: "global",
       commands: [
-        ...["status", "usage", "doctor", "models"].map((name) => ({
+        ...["status", "usage", "doctor"].map((name) => ({
           id: `antigravity.${name}`,
           title: `Antigravity: ${name}`,
           group: "Antigravity",

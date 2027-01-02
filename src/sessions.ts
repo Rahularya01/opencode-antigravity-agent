@@ -371,12 +371,12 @@ export function make(deps: Dependencies) {
     }
   }
 
-  async function discard(entry: Entry) {
+  async function discard(entry: Entry, cli: typeof deps.cli) {
     const id = entry.live?.session.id
     await stop(entry).catch(warn)
     temporary.delete(entry)
-    const executable = deps.cli.which()
-    if (id && executable) await deps.cli.run(executable, ["conversations", "clean", "--yes", id]).catch(warn)
+    const executable = cli.which()
+    if (id && executable) await cli.run(executable, ["conversations", "clean", "--yes", id]).catch(warn)
   }
 
   return {
@@ -390,11 +390,12 @@ export function make(deps: Dependencies) {
         const active = new AbortController()
         entry.active = active
         entry.agent = request.agent
+        const cli = deps.cli.snapshot?.() ?? deps.cli
         try {
           await turn(entry, request, AbortSignal.any([signal, active.signal]))
         } finally {
           entry.active = undefined
-          if (!request.sessionID) void discard(entry)
+          if (!request.sessionID) void discard(entry, cli)
           // Subagents, permission prompts and questions can outlast IDLE_MS, so idle() starts the timer for those.
           else if (!entry.live?.waiting) arm(entry)
         }
@@ -451,11 +452,12 @@ export function make(deps: Dependencies) {
       if (entry.queued || entry.live?.waiting) throw new Error("Wait for this session to finish first.")
       return exclusive(entry, async () => {
         const record = await sourceRecord(sessionID)
-        const executable = deps.cli.which()
+        const cli = deps.cli.snapshot?.() ?? deps.cli
+        const executable = cli.which()
         if (!executable || record?.agySessionID !== expected || !/^[a-zA-Z0-9][\w-]+$/.test(expected))
           throw new Error("Conversation changed. Check /antigravity-conversations again.")
         await stop(entry)
-        await deps.cli.run(executable, ["conversations", "clean", "--yes", expected])
+        await cli.run(executable, ["conversations", "clean", "--yes", expected])
         entry.record = undefined
         await records.remove(sessionID)
       }).finally(() => {
